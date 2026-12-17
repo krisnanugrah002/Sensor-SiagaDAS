@@ -1,6 +1,16 @@
 import { evaluateStationVisualStatus, STATUS_META } from '../utils/stationStatus';
 
-export function StationTable({ stations, selectedStationCode, onSelectStation }) {
+export function StationTable({
+  stations,
+  selectedStationCode,
+  onSelectStation,
+  checkedCodes,
+  onToggleCheck,
+  onToggleCheckAllFiltered,
+}) {
+  const allFilteredChecked =
+    stations.length > 0 && stations.every((st) => checkedCodes.has(st.station_code));
+
   return (
     <section
       aria-label="Daftar Stasiun Sensor"
@@ -12,15 +22,27 @@ export function StationTable({ stations, selectedStationCode, onSelectStation })
             Daftar Titik Pantau
           </h2>
           <p className="font-body text-body-sm text-muted">
-            Klik baris stasiun atau marker di peta untuk memilih stasiun aktif di panel kontrol.
+            Klik baris stasiun atau marker peta untuk kontrol tunggal. Centang kotak untuk Auto-Send.
           </p>
         </div>
+        <span className="px-gutter-sm py-0.5 bg-canvas border border-border rounded-sm font-label text-label-sm text-primary tabular-nums">
+          {checkedCodes.size} Dicentang
+        </span>
       </div>
 
       <div className="w-full border border-border rounded overflow-x-auto max-h-[380px] overflow-y-auto">
         <table className="w-full text-left border-collapse">
           <thead className="bg-canvas border-b border-border sticky top-0 z-10">
             <tr>
+              <th className="px-gutter-sm py-gutter-sm w-10 text-center">
+                <input
+                  type="checkbox"
+                  checked={allFilteredChecked}
+                  onChange={() => onToggleCheckAllFiltered(stations)}
+                  aria-label="Pilih semua titik yang terfilter"
+                  className="w-4 h-4 rounded-sm border-border text-primary focus:ring-0"
+                />
+              </th>
               <th className="px-gutter-md py-gutter-sm font-label text-label-sm uppercase text-primary">
                 Kode
               </th>
@@ -46,7 +68,7 @@ export function StationTable({ stations, selectedStationCode, onSelectStation })
             {stations.length === 0 ? (
               <tr>
                 <td
-                  colSpan={6}
+                  colSpan={7}
                   className="px-gutter-md py-gutter-lg text-center font-body text-body-md text-muted"
                 >
                   Tidak ada stasiun yang sesuai filter.
@@ -55,6 +77,7 @@ export function StationTable({ stations, selectedStationCode, onSelectStation })
             ) : (
               stations.map((st) => {
                 const isSelected = st.station_code === selectedStationCode;
+                const isChecked = checkedCodes.has(st.station_code);
                 const visualStatus = evaluateStationVisualStatus(st);
                 const meta = STATUS_META[visualStatus] || STATUS_META.NORMAL;
 
@@ -66,6 +89,18 @@ export function StationTable({ stations, selectedStationCode, onSelectStation })
                       isSelected ? 'bg-canvas' : 'hover:bg-canvas'
                     }`}
                   >
+                    <td
+                      className="px-gutter-sm py-gutter-sm text-center"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={isChecked}
+                        onChange={() => onToggleCheck(st.station_code)}
+                        aria-label={`Pilih ${st.station_code} untuk Auto-Send`}
+                        className="w-4 h-4 rounded-sm border-border text-primary focus:ring-0"
+                      />
+                    </td>
                     <td className="px-gutter-md py-gutter-sm font-mono text-mono-code text-primary whitespace-nowrap">
                       <span className="inline-flex items-center gap-1.5">
                         {isSelected && (

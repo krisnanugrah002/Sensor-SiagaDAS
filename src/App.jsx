@@ -1,12 +1,24 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { API_BASE_URL } from './config/env';
 import { appendSentLog, initAndSeedSensorDb, updateStation } from './db/sensorDb';
 import { fetchStationConfig, sendSingleTelemetry } from './lib/telemetryApi';
+import { AutoSendBar } from './components/AutoSendBar';
 import { SimulatorMap } from './components/SimulatorMap';
 import { StationFilterBar } from './components/StationFilterBar';
 import { StationTable } from './components/StationTable';
 import { StationControlPanel } from './components/StationControlPanel';
 import { filterStations } from './utils/stationStatus';
+import { computeFluctuatedReadings } from './utils/telemetryValidation';
+
+function formatWibClock(date) {
+  return `${new Intl.DateTimeFormat('id-ID', {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+    timeZone: 'Asia/Jakarta',
+  }).format(date)} WIB`;
+}
 
 export default function App() {
   const [stations, setStations] = useState([]);
@@ -18,6 +30,17 @@ export default function App() {
   const [statusFilter, setStatusFilter] = useState('ALL');
   const [search, setSearch] = useState('');
   const [selectedStationCode, setSelectedStationCode] = useState('DAS1-T01');
+
+  const [checkedCodes, setCheckedCodes] = useState(() => new Set());
+  const [autoSendEnabled, setAutoSendEnabled] = useState(false);
+  const [autoSendIntervalSec, setAutoSendIntervalSec] = useState(10);
+  const [autoSendWarning, setAutoSendWarning] = useState('');
+  const [lastTickSummary, setLastTickSummary] = useState(null);
+
+  const stationsRef = useRef(stations);
+  stationsRef.current = stations;
+  const checkedCodesRef = useRef(checkedCodes);
+  checkedCodesRef.current = checkedCodes;
 
   useEffect(() => {
     let active = true;
@@ -64,7 +87,7 @@ export default function App() {
     }
   };
 
-  const handleSendTelemetry = async (station, readings) => {
+  const handleSendTelemetry = useCallback(async (station, readings) => {
     try {
       const result = await sendSingleTelemetry(station, readings);
       const updated = await updateStation(station.station_code, {
@@ -96,7 +119,7 @@ export default function App() {
       });
       throw err;
     }
-  };
+  }, []);
 
   const handleSyncConfig = async (station) => {
     const cfg = await fetchStationConfig(station);
@@ -120,6 +143,100 @@ export default function App() {
     }
     return cfg;
   };
+
+  const handleToggleCheck = (stationCode) => {
+    setAutoSendWarning('');
+    setCheckedCodes((prev) => {
+      const next = new Set(prev);
+      if (next.has(stationCode)) {
+        next.delete(stationCode);
+      } else {
+        next.add(stationCode);
+      }
+      if (next.size === 0) {
+        setAutoSendEnabled(false);
+      }
+      return next;
+    });
+  };
+
+  const handleToggleCheckAllFiltered = (visibleStations) => {
+    setAutoSendWarning('');
+    setCheckedCodes((prev) => {
+      const next = new Set(prev);
+      const allSelected =
+        visibleStations.length > 0 &&
+        visibleStations.every((st) => next.has(st.station_code));
+      if (allSelected) {
+        visibleStations.forEach((st) => next.delete(st.station_code));
+      } else {
+        visibleStations.forEach((st) => next.add(st.station_code));
+      }
+      if (next.size === 0) {
+        setAutoSendEnabled(false);
+      }
+      return next;
+    });
+  };
+
+  const handleClearChecked = () => {
+    setCheckedCodes(new Set());
+    setAutoSendEnabled(false);
+  };
+
+  const handleToggleAutoSend = () => {
+    if (!autoSendEnabled) {
+      if (checkedCodes.size === 0) {
+        setAutoSendWarning('Centang minimal 1 titik pantau pada tabel sebelum mengaktifkan Auto-Send.');
+        return;
+      }
+      setAutoSendWarning('');
+      setAutoSendEnabled(true);
+    } else {
+      setAutoSendEnabled(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!autoSendEnabled) {
+      return undefined;
+    }
+
+    let cancelled = false;
+    const executeTick = async () => {
+      const activeCodes = checkedCodesRef.current;
+      const targets = stationsRef.current.filter((st) => activeCodes.has(st.station_code));
+      if (targets.length === 0) {
+        if (!cancelled) {
+          setAutoSendEnabled(false);
+        }
+        return;
+      }
+
+      const results = await Promise.allSettled(
+        targets.map((st) => handleSendTelemetry(st, computeFluctuatedReadings(st)))
+      );
+
+      if (cancelled) {
+        return;
+      }
+
+      const successCount = results.filter((r) => r.status === 'fulfilled').length;
+      const failCount = results.length - successCount;
+      setLastTickSummary({
+        timeLabel: formatWibClock(new Date()),
+        successCount,
+        failCount,
+        totalCount: results.length,
+      });
+    };
+
+    const timerId = window.setInterval(executeTick, autoSendIntervalSec * 1000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timerId);
+    };
+  }, [autoSendEnabled, autoSendIntervalSec, handleSendTelemetry]);
 
   return (
     <div className="min-h-screen bg-canvas flex flex-col">
@@ -180,6 +297,17 @@ export default function App() {
           totalAll={stations.length}
         />
 
+        <AutoSendBar
+          enabled={autoSendEnabled}
+          intervalSec={autoSendIntervalSec}
+          checkedCount={checkedCodes.size}
+          warning={autoSendWarning}
+          lastTickSummary={lastTickSummary}
+          onToggle={handleToggleAutoSend}
+          onIntervalChange={setAutoSendIntervalSec}
+          onClearChecked={handleClearChecked}
+        />
+
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-gutter-base items-start">
           {/* Left / Main: Map + Table */}
           <div className="lg:col-span-8 flex flex-col gap-gutter-base min-w-0">
@@ -193,6 +321,9 @@ export default function App() {
               stations={filteredStations}
               selectedStationCode={selectedStation?.station_code || null}
               onSelectStation={setSelectedStationCode}
+              checkedCodes={checkedCodes}
+              onToggleCheck={handleToggleCheck}
+              onToggleCheckAllFiltered={handleToggleCheckAllFiltered}
             />
           </div>
 

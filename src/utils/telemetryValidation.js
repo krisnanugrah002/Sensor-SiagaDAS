@@ -65,3 +65,24 @@ export function validateTelemetryInput({
         : null,
   };
 }
+
+export function computeFluctuatedReadings(station, rng = Math.random) {
+  const baseRain = Number(station?.last_rainfall_mm ?? 0);
+  const baseWater = Number(station?.last_water_level_cm ?? 65);
+  const baseBattery =
+    station?.last_battery_pct !== null && station?.last_battery_pct !== undefined
+      ? Number(station.last_battery_pct)
+      : 95;
+
+  const rainDelta = (rng() * 1.6 - 0.8);
+  const waterDelta = (rng() * 6.0 - 3.0);
+
+  const nextRain = Math.max(0, Math.round((baseRain + rainDelta) * 100) / 100);
+  const nextWater = Math.max(0, Math.round((baseWater + waterDelta) * 100) / 100);
+
+  return {
+    rainfall_mm: nextRain,
+    water_level_cm: nextWater,
+    battery_pct: Math.min(100, Math.max(0, Math.round(baseBattery))),
+  };
+}
