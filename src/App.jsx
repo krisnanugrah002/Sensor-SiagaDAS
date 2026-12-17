@@ -17,36 +17,34 @@ import {
   sendSingleTelemetry,
   sendTelemetryBatch,
 } from './lib/telemetryApi';
-import { AutoSendBar } from './components/AutoSendBar';
-import { OfflineSyncBar } from './components/OfflineSyncBar';
-import { PayloadInspectorModal } from './components/PayloadInspectorModal';
-import { ScenarioPresetBar } from './components/ScenarioPresetBar';
-import { SentLogFeed } from './components/SentLogFeed';
-import { SimulatorMap } from './components/SimulatorMap';
-import { StationFilterBar } from './components/StationFilterBar';
+import { DasButtonStrip } from './components/DasButtonStrip';
 import { StationTable } from './components/StationTable';
-import { StationControlPanel } from './components/StationControlPanel';
+import { SimpleConditionBar } from './components/SimpleConditionBar';
+import { ManualSensorControl } from './components/ManualSensorControl';
+import { SentLogFeed } from './components/SentLogFeed';
+import { PayloadInspectorModal } from './components/PayloadInspectorModal';
 import { MAX_SENT_LOGS } from './utils/sentLogUtils';
 import { filterStations, isLocalAwasExceeded } from './utils/stationStatus';
-import { computeFluctuatedReadings } from './utils/telemetryValidation';
 import {
   buildAwasReadingsForStation,
   buildFlatlineBurstItems,
   buildLowBatteryReadingsForStation,
+  buildNormalReadingsForStation,
+  buildSiagaReadingsForStation,
+  buildWaspadaReadingsForStation,
   isStationModifiedFromNormal,
-  MULTI_SENSOR_DAS1_CODES,
   NORMAL_BASELINE_READINGS,
 } from './utils/scenarioPresets';
 
-function formatWibClock(date) {
-  return `${new Intl.DateTimeFormat('id-ID', {
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hour12: false,
-    timeZone: 'Asia/Jakarta',
-  }).format(date)} WIB`;
-}
+const CONDITION_LABELS = {
+  NORMAL: 'Aman (Normal)',
+  WASPADA: 'Waspada',
+  SIAGA: 'Siaga',
+  AWAS: 'Awas (Bahaya)',
+  ANOMALY_FLATLINE: 'Anomali (Data Macet)',
+  ANOMALY_SPIKE: 'Anomali (Lonjakan)',
+  LOW_BATTERY: 'Baterai Lemah (12%)',
+};
 
 export default function App() {
   const [stations, setStations] = useState([]);
@@ -54,16 +52,9 @@ export default function App() {
   const [dbError, setDbError] = useState('');
 
   const [dasFilter, setDasFilter] = useState('ALL');
-  const [zoneFilter, setZoneFilter] = useState('ALL');
-  const [statusFilter, setStatusFilter] = useState('ALL');
   const [search, setSearch] = useState('');
   const [selectedStationCode, setSelectedStationCode] = useState('DAS1-T01');
-
   const [checkedCodes, setCheckedCodes] = useState(() => new Set());
-  const [autoSendEnabled, setAutoSendEnabled] = useState(false);
-  const [autoSendIntervalSec, setAutoSendIntervalSec] = useState(10);
-  const [autoSendWarning, setAutoSendWarning] = useState('');
-  const [lastTickSummary, setLastTickSummary] = useState(null);
 
   const [queueSummary, setQueueSummary] = useState({
     pendingByStation: {},
@@ -71,11 +62,8 @@ export default function App() {
     totalSynced: 0,
   });
   const [isSyncingBatch, setIsSyncingBatch] = useState(false);
-  const [lastBatchResult, setLastBatchResult] = useState(null);
-  const [syncError, setSyncError] = useState('');
-
-  const [runningScenario, setRunningScenario] = useState('');
-  const [scenarioResult, setScenarioResult] = useState(null);
+  const [runningAction, setRunningAction] = useState('');
+  const [actionFeedback, setActionFeedback] = useState(null);
 
   const [sentLogs, setSentLogs] = useState([]);
   const [isLogsPaused, setIsLogsPaused] = useState(false);
@@ -139,7 +127,7 @@ export default function App() {
       })
       .catch((err) => {
         if (!active) return;
-        setDbError(err.message || 'Gagal memuat IndexedDB simulator.');
+        setDbError(err.message || 'Gagal memuat database lokal simulator.');
       });
     return () => {
       active = false;
@@ -150,11 +138,11 @@ export default function App() {
     () =>
       filterStations(stations, {
         dasFilter,
-        zoneFilter,
-        statusFilter,
+        zoneFilter: 'ALL',
+        statusFilter: 'ALL',
         search,
       }),
-    [stations, dasFilter, zoneFilter, statusFilter, search]
+    [stations, dasFilter, search]
   );
 
   const selectedStation = useMemo(
@@ -192,7 +180,10 @@ export default function App() {
         last_rainfall_mm: readings.rainfall_mm,
         last_water_level_cm: readings.water_level_cm,
         last_battery_pct: readings.battery_pct ?? station.last_battery_pct,
-        local_alarm_active: station.local_alarm_active || localAlarmTriggered,
+        local_alarm_active:
+          options.stationPatch?.local_alarm_active !== undefined
+            ? options.stationPatch.local_alarm_active
+            : station.local_alarm_active || localAlarmTriggered,
       });
       if (updated) {
         setStations((prev) =>
@@ -206,7 +197,7 @@ export default function App() {
     [refreshQueueSummary]
   );
 
-  const handleSendTelemetry = useCallback(
+  const handleSendReading = useCallback(
     async (station, readings, options = {}) => {
       if (!station.is_online) {
         return bufferReadingLocally(station, readings, 'OFFLINE_MODE', options);
@@ -263,8 +254,8 @@ export default function App() {
 
   const syncStationQueue = useCallback(
     async (station) => {
-      const pendingRecords = await getPendingOfflineRecords(station.station_code);
-      if (pendingRecords.length === 0) {
+      const pending = await getPendingOfflineRecords(station.station_code);
+      if (pending.length === 0) {
         if (station.local_alarm_active) {
           const cleared = await updateStation(station.station_code, {
             local_alarm_active: false,
@@ -278,13 +269,13 @@ export default function App() {
         return null;
       }
 
-      const localIds = pendingRecords.map((item) => item.local_id);
+      const localIds = pending.map((r) => r.local_id);
       try {
-        const result = await sendTelemetryBatch(station, pendingRecords);
+        const result = await sendTelemetryBatch(station, pending);
         await markOfflineRecordsStatus(localIds, 'SYNCED');
         const updated = await updateStation(station.station_code, {
-          last_synced_at: result.summary.received_at,
           local_alarm_active: false,
+          last_synced_at: new Date().toISOString(),
         });
         if (updated) {
           setStations((prev) =>
@@ -299,13 +290,9 @@ export default function App() {
           response_payload: result.responsePayload,
         });
         await refreshQueueSummary();
-        setLastBatchResult({
-          scopeLabel: station.station_code,
-          ...result.summary,
-        });
-        return result.summary;
+        return result.responsePayload;
       } catch (err) {
-        await markOfflineRecordsStatus(localIds, 'FAILED');
+        await markOfflineRecordsStatus(localIds, 'FAILED', err.message);
         await recordSentLog({
           station_code: station.station_code,
           endpoint: '/telemetry/batch',
@@ -319,101 +306,6 @@ export default function App() {
     },
     [recordSentLog, refreshQueueSummary]
   );
-
-  const handleToggleStationOnline = useCallback(
-    async (stationCode, nextOnline) => {
-      setSyncError('');
-      const updated = await updateStation(stationCode, { is_online: nextOnline });
-      if (!updated) {
-        return;
-      }
-      setStations((prev) =>
-        prev.map((s) => (s.station_code === stationCode ? updated : s))
-      );
-
-      if (nextOnline) {
-        setIsSyncingBatch(true);
-        try {
-          await syncStationQueue(updated);
-        } catch (err) {
-          setSyncError(err.message || `Gagal sinkronisasi batch untuk ${stationCode}.`);
-        } finally {
-          setIsSyncingBatch(false);
-        }
-      }
-    },
-    [syncStationQueue]
-  );
-
-  const syncOnlineStations = useCallback(
-    async (targetStations, scopeLabel) => {
-      setSyncError('');
-      setIsSyncingBatch(true);
-      let totalRecords = 0;
-      let insertedCount = 0;
-      let duplicateCount = 0;
-      const localEdgeAlertsCreated = [];
-      let syncedAny = false;
-      let lastSyncStatus = 'COMPLETED';
-
-      try {
-        for (const st of targetStations) {
-          if (!st.is_online) continue;
-          const summary = await syncStationQueue(st);
-          if (summary) {
-            syncedAny = true;
-            totalRecords += summary.total_records;
-            insertedCount += summary.inserted_count;
-            duplicateCount += summary.duplicate_count;
-            localEdgeAlertsCreated.push(...(summary.local_edge_alerts_created || []));
-            lastSyncStatus = summary.sync_status;
-          }
-        }
-        if (syncedAny) {
-          setLastBatchResult({
-            scopeLabel,
-            sync_status: lastSyncStatus,
-            total_records: totalRecords,
-            inserted_count: insertedCount,
-            duplicate_count: duplicateCount,
-            local_edge_alerts_created: localEdgeAlertsCreated,
-          });
-        }
-      } catch (err) {
-        setSyncError(err.message || 'Gagal menyinkronkan antrean batch.');
-      } finally {
-        setIsSyncingBatch(false);
-      }
-    },
-    [syncStationQueue]
-  );
-
-  const handleBulkOnlineToggle = useCallback(
-    async (targetStations, nextOnline) => {
-      setSyncError('');
-      const updatedMap = new Map();
-      for (const st of targetStations) {
-        const updated = await updateStation(st.station_code, { is_online: nextOnline });
-        if (updated) {
-          updatedMap.set(st.station_code, updated);
-        }
-      }
-
-      setStations((prev) =>
-        prev.map((s) => updatedMap.get(s.station_code) || s)
-      );
-
-      if (nextOnline) {
-        const updatedList = Array.from(updatedMap.values());
-        await syncOnlineStations(updatedList, `${updatedList.length} titik terfilter`);
-      }
-    },
-    [syncOnlineStations]
-  );
-
-  const handleSyncAllPending = useCallback(async () => {
-    await syncOnlineStations(stationsRef.current, 'Semua Titik Online');
-  }, [syncOnlineStations]);
 
   const handleSyncConfig = async (station) => {
     const cfg = await fetchStationConfig(station);
@@ -439,7 +331,6 @@ export default function App() {
   };
 
   const handleToggleCheck = (stationCode) => {
-    setAutoSendWarning('');
     setCheckedCodes((prev) => {
       const next = new Set(prev);
       if (next.has(stationCode)) {
@@ -447,15 +338,11 @@ export default function App() {
       } else {
         next.add(stationCode);
       }
-      if (next.size === 0) {
-        setAutoSendEnabled(false);
-      }
       return next;
     });
   };
 
   const handleToggleCheckAllFiltered = (visibleStations) => {
-    setAutoSendWarning('');
     setCheckedCodes((prev) => {
       const next = new Set(prev);
       const allSelected =
@@ -466,182 +353,180 @@ export default function App() {
       } else {
         visibleStations.forEach((st) => next.add(st.station_code));
       }
-      if (next.size === 0) {
-        setAutoSendEnabled(false);
-      }
       return next;
     });
   };
 
   const handleClearChecked = () => {
     setCheckedCodes(new Set());
-    setAutoSendEnabled(false);
   };
 
-  const handleToggleAutoSend = () => {
-    if (!autoSendEnabled) {
-      if (checkedCodes.size === 0) {
-        setAutoSendWarning('Centang minimal 1 titik pantau pada tabel sebelum mengaktifkan Auto-Send.');
+  const getCheckedStations = () =>
+    stationsRef.current.filter((st) => checkedCodesRef.current.has(st.station_code));
+
+  const handleTriggerCondition = useCallback(
+    async (conditionKey) => {
+      const targets = getCheckedStations();
+      if (targets.length === 0) {
+        setActionFeedback({
+          ok: false,
+          message: 'Centang minimal 1 sensor pada tabel terlebih dahulu sebelum memilih kondisi.',
+        });
         return;
       }
-      setAutoSendWarning('');
-      setAutoSendEnabled(true);
-    } else {
-      setAutoSendEnabled(false);
-    }
-  };
 
-  const handleTriggerMultiSensorFlood = useCallback(async () => {
-    setRunningScenario('multi_flood');
-    setScenarioResult(null);
-    const targets = stationsRef.current.filter((st) =>
-      MULTI_SENSOR_DAS1_CODES.includes(st.station_code)
-    );
-    let sentCount = 0;
-    let queuedCount = 0;
-    const alertIds = new Set();
+      setRunningAction(conditionKey);
+      setActionFeedback(null);
+
+      let sentCount = 0;
+      let queuedCount = 0;
+      const errors = [];
+
+      for (const st of targets) {
+        try {
+          if (conditionKey === 'ANOMALY_FLATLINE') {
+            const { items } = buildFlatlineBurstItems(st);
+            for (const item of items) {
+              const res = await handleSendReading(st, item.readings, {
+                recordedAt: item.recordedAt,
+                stationPatch: { flatline_locked: true },
+              });
+              if (res.queued) queuedCount += 1;
+              else sentCount += 1;
+            }
+          } else {
+            let readings;
+            let stationPatch = { flatline_locked: false, local_alarm_active: false };
+
+            if (conditionKey === 'NORMAL') {
+              readings = buildNormalReadingsForStation();
+            } else if (conditionKey === 'WASPADA') {
+              readings = buildWaspadaReadingsForStation(st);
+            } else if (conditionKey === 'SIAGA') {
+              readings = buildSiagaReadingsForStation(st);
+            } else if (conditionKey === 'AWAS' || conditionKey === 'ANOMALY_SPIKE') {
+              readings = buildAwasReadingsForStation(st);
+              stationPatch = { flatline_locked: false };
+            } else if (conditionKey === 'LOW_BATTERY') {
+              readings = buildLowBatteryReadingsForStation(st);
+              stationPatch = {};
+            }
+
+            const res = await handleSendReading(st, readings, { stationPatch });
+            if (res.queued) queuedCount += 1;
+            else sentCount += 1;
+          }
+        } catch (err) {
+          errors.push(`${st.station_code}: ${err.message}`);
+        }
+      }
+
+      const label = CONDITION_LABELS[conditionKey] || conditionKey;
+      setActionFeedback({
+        ok: errors.length === 0,
+        message:
+          errors.length === 0
+            ? `Kondisi "${label}" diterapkan pada ${targets.length} sensor.`
+            : `Sebagian pengiriman gagal saat menerapkan "${label}": ${errors.join('; ')}`,
+        detail: `Terkirim langsung: ${sentCount} · Antrean offline: ${queuedCount}`,
+      });
+      setRunningAction('');
+    },
+    [handleSendReading]
+  );
+
+  const handleDisconnectChecked = useCallback(async () => {
+    const targets = getCheckedStations();
+    if (targets.length === 0) {
+      setActionFeedback({
+        ok: false,
+        message: 'Centang minimal 1 sensor pada tabel untuk memutuskan koneksi.',
+      });
+      return;
+    }
+
+    setRunningAction('DISCONNECT');
+    setActionFeedback(null);
+
+    const patches = {};
+    for (const st of targets) {
+      patches[st.station_code] = { is_online: false };
+    }
+    const updatedList = await updateStationsBulk(patches);
+    const updatedMap = new Map(updatedList.map((st) => [st.station_code, st]));
+    setStations((prev) => prev.map((st) => updatedMap.get(st.station_code) || st));
+
+    setActionFeedback({
+      ok: true,
+      message: `Koneksi diputus untuk ${targets.length} sensor.`,
+      detail: 'Data kondisi baru selama terputus akan masuk ke antrean offline hingga diaktifkan kembali.',
+    });
+    setRunningAction('');
+  }, []);
+
+  const handleActivateChecked = useCallback(async () => {
+    const targets = getCheckedStations();
+    if (targets.length === 0) {
+      setActionFeedback({
+        ok: false,
+        message: 'Centang minimal 1 sensor pada tabel untuk mengaktifkan koneksi.',
+      });
+      return;
+    }
+
+    setRunningAction('ACTIVATE');
+    setIsSyncingBatch(true);
+    setActionFeedback(null);
+
+    const patches = {};
+    for (const st of targets) {
+      patches[st.station_code] = { is_online: true };
+    }
+    const updatedList = await updateStationsBulk(patches);
+    const updatedMap = new Map(updatedList.map((st) => [st.station_code, st]));
+    setStations((prev) => prev.map((st) => updatedMap.get(st.station_code) || st));
+
+    let syncedStations = 0;
+    let totalSyncedRecords = 0;
     const errors = [];
 
-    for (const st of targets) {
-      const readings = buildAwasReadingsForStation(st);
+    for (const st of updatedList) {
       try {
-        const res = await handleSendTelemetry(st, readings, {
-          stationPatch: { flatline_locked: false },
-        });
-        if (res.queued) {
-          queuedCount += 1;
-        } else {
-          sentCount += 1;
-          if (res.responsePayload?.alert_id) {
-            alertIds.add(res.responsePayload.alert_id);
-          }
+        const summary = await syncStationQueue(st);
+        if (summary) {
+          syncedStations += 1;
+          totalSyncedRecords += summary.total_records || 0;
         }
       } catch (err) {
         errors.push(`${st.station_code}: ${err.message}`);
       }
     }
 
-    const alertSummary =
-      alertIds.size > 0
-        ? `Alert validasi dipicu: #${Array.from(alertIds).join(', #')}`
-        : queuedCount > 0
-          ? 'Tersimpan di offline_queue (menunggu online/sync).'
-          : 'Tidak ada alert_id yang dikembalikan.';
-
-    setScenarioResult({
+    setActionFeedback({
       ok: errors.length === 0,
       message:
         errors.length === 0
-          ? `Banjir Multi-Sensor DAS 1 selesai (${targets.map((t) => t.station_code).join(', ')}).`
-          : `Banjir Multi-Sensor DAS 1 sebagian gagal: ${errors.join('; ')}`,
-      detail: `Terkirim: ${sentCount} · Offline: ${queuedCount} · ${alertSummary}`,
+          ? `Koneksi diaktifkan untuk ${targets.length} sensor dan sinkronisasi otomatis selesai.`
+          : `Koneksi aktif, namun sebagian sinkronisasi gagal: ${errors.join('; ')}`,
+      detail:
+        totalSyncedRecords > 0
+          ? `${totalSyncedRecords} data antrean dari ${syncedStations} sensor berhasil dikirim ke server`
+          : 'Tidak ada data tertunda pada antrean offline',
     });
-    setRunningScenario('');
-  }, [handleSendTelemetry]);
-
-  const handleTriggerSingleSpike = useCallback(async () => {
-    if (!selectedStation) return;
-    setRunningScenario('single_spike');
-    setScenarioResult(null);
-    const readings = buildAwasReadingsForStation(selectedStation);
-
-    try {
-      const res = await handleSendTelemetry(selectedStation, readings, {
-        stationPatch: { flatline_locked: false },
-      });
-      if (res.queued) {
-        setScenarioResult({
-          ok: true,
-          message: `Lonjakan Tunggal (Anomali) ${selectedStation.station_code} direkam ke offline_queue.`,
-          detail: `rainfall=${readings.rainfall_mm}mm, water=${readings.water_level_cm}cm`,
-        });
-      } else {
-        const p = res.responsePayload;
-        setScenarioResult({
-          ok: true,
-          message: `Lonjakan Tunggal ${selectedStation.station_code} terkirim (Level: ${p.evaluated_level}).`,
-          detail: `is_anomaly_flag=${String(p.is_anomaly_flag)} · alert_id=${p.alert_id ?? 'null'}`,
-        });
-      }
-    } catch (err) {
-      setScenarioResult({
-        ok: false,
-        message: `Gagal menjalankan Lonjakan Tunggal untuk ${selectedStation.station_code}: ${err.message}`,
-      });
-    } finally {
-      setRunningScenario('');
-    }
-  }, [handleSendTelemetry, selectedStation]);
-
-  const handleTriggerFlatline = useCallback(async () => {
-    if (!selectedStation) return;
-    setRunningScenario('flatline');
-    setScenarioResult(null);
-
-    const { readings, items } = buildFlatlineBurstItems(selectedStation);
-    let sentCount = 0;
-    let queuedCount = 0;
-    const errors = [];
-
-    for (const item of items) {
-      try {
-        const res = await handleSendTelemetry(selectedStation, item.readings, {
-          recordedAt: item.recordedAt,
-          stationPatch: { flatline_locked: true },
-        });
-        if (res.queued) {
-          queuedCount += 1;
-        } else {
-          sentCount += 1;
-        }
-      } catch (err) {
-        errors.push(err.message);
-      }
-    }
-
-    setScenarioResult({
-      ok: errors.length === 0,
-      message:
-        errors.length === 0
-          ? `Injeksi Flatline ${selectedStation.station_code}: ${items.length} bacaan identik berjarak 10 detik diproses & fluktuasi Auto-Send dikunci.`
-          : `Injeksi Flatline ${selectedStation.station_code} gagal sebagian: ${errors[0]}`,
-      detail: `rainfall=${readings.rainfall_mm}mm, water=${readings.water_level_cm}cm · Terkirim=${sentCount}, Offline=${queuedCount}`,
-    });
-    setRunningScenario('');
-  }, [handleSendTelemetry, selectedStation]);
-
-  const handleTriggerLowBattery = useCallback(async () => {
-    if (!selectedStation) return;
-    setRunningScenario('low_battery');
-    setScenarioResult(null);
-    const readings = buildLowBatteryReadingsForStation(selectedStation);
-
-    try {
-      const res = await handleSendTelemetry(selectedStation, readings);
-      setScenarioResult({
-        ok: true,
-        message: res.queued
-          ? `Baterai Lemah (${readings.battery_pct}%) ${selectedStation.station_code} disimpan ke offline_queue.`
-          : `Baterai Lemah (${readings.battery_pct}%) ${selectedStation.station_code} berhasil dikirim ke SiagaDAS.`,
-        detail: `battery_pct=${readings.battery_pct}%`,
-      });
-    } catch (err) {
-      setScenarioResult({
-        ok: false,
-        message: `Gagal mengirim Baterai Lemah untuk ${selectedStation.station_code}: ${err.message}`,
-      });
-    } finally {
-      setRunningScenario('');
-    }
-  }, [handleSendTelemetry, selectedStation]);
+    setIsSyncingBatch(false);
+    setRunningAction('');
+  }, [syncStationQueue]);
 
   const handleResetNormal = useCallback(async () => {
-    setRunningScenario('reset_normal');
-    setScenarioResult(null);
+    setRunningAction('RESET');
+    setActionFeedback(null);
 
     const snapshot = stationsRef.current;
+    const checked = checkedCodesRef.current;
     const toSyncOnline = snapshot.filter(
-      (st) => st.is_online && isStationModifiedFromNormal(st)
+      (st) =>
+        st.is_online &&
+        (isStationModifiedFromNormal(st) || checked.has(st.station_code))
     );
 
     const patchesByCode = {};
@@ -651,6 +536,7 @@ export default function App() {
         last_water_level_cm: NORMAL_BASELINE_READINGS.water_level_cm,
         last_battery_pct: NORMAL_BASELINE_READINGS.battery_pct,
         flatline_locked: false,
+        local_alarm_active: false,
       };
     }
 
@@ -666,68 +552,29 @@ export default function App() {
         ...patchesByCode[st.station_code],
       };
       try {
-        await handleSendTelemetry(target, NORMAL_BASELINE_READINGS);
+        await handleSendReading(target, NORMAL_BASELINE_READINGS, {
+          stationPatch: { flatline_locked: false, local_alarm_active: false },
+        });
         syncedNormalCount += 1;
       } catch (err) {
         errors.push(`${st.station_code}: ${err.message}`);
       }
     }
 
-    setScenarioResult({
+    setActionFeedback({
       ok: errors.length === 0,
       message:
         errors.length === 0
-          ? `Reset Normal selesai untuk ${snapshot.length} titik pantau (kunci Flatline dibuka).`
-          : `Reset Normal lokal selesai, sebagian pengiriman normal gagal: ${errors.join('; ')}`,
-      detail: `Sync normal ke server: ${syncedNormalCount}/${toSyncOnline.length} titik online yang berubah`,
+          ? `Semua sensor (${snapshot.length} titik) dikembalikan ke kondisi normal.`
+          : `Reset lokal selesai, sebagian pengiriman normal gagal: ${errors.join('; ')}`,
+      detail: `Data normal dikirim ke server untuk ${syncedNormalCount} sensor online`,
     });
-    setRunningScenario('');
-  }, [handleSendTelemetry]);
-
-  useEffect(() => {
-    if (!autoSendEnabled) {
-      return undefined;
-    }
-
-    let cancelled = false;
-    const executeTick = async () => {
-      const activeCodes = checkedCodesRef.current;
-      const targets = stationsRef.current.filter((st) => activeCodes.has(st.station_code));
-      if (targets.length === 0) {
-        if (!cancelled) {
-          setAutoSendEnabled(false);
-        }
-        return;
-      }
-
-      const results = await Promise.allSettled(
-        targets.map((st) => handleSendTelemetry(st, computeFluctuatedReadings(st)))
-      );
-
-      if (cancelled) {
-        return;
-      }
-
-      const successCount = results.filter((r) => r.status === 'fulfilled').length;
-      const failCount = results.length - successCount;
-      setLastTickSummary({
-        timeLabel: formatWibClock(new Date()),
-        successCount,
-        failCount,
-        totalCount: results.length,
-      });
-    };
-
-    const timerId = window.setInterval(executeTick, autoSendIntervalSec * 1000);
-    return () => {
-      cancelled = true;
-      window.clearInterval(timerId);
-    };
-  }, [autoSendEnabled, autoSendIntervalSec, handleSendTelemetry]);
+    setRunningAction('');
+  }, [handleSendReading]);
 
   return (
     <div className="min-h-screen bg-canvas flex flex-col">
-      {/* Top Navbar (64px, solid #264653) */}
+      {/* Top Navbar */}
       <header className="h-16 min-h-16 bg-primary text-on-primary border-b border-sidebar-divider px-gutter-lg flex items-center justify-between gap-gutter-sm shrink-0">
         <div className="flex items-center gap-gutter-sm min-w-0">
           <div
@@ -740,10 +587,10 @@ export default function App() {
           </div>
           <div className="min-w-0">
             <h1 className="font-headline text-headline-card text-on-primary leading-tight truncate">
-              Web Simulator Sensor SiagaDAS
+              Simulator Sensor SiagaDAS
             </h1>
             <p className="font-label text-label-sm text-sidebar-muted truncate">
-              Simulasi 42 Node Edge (3 DAS · 18 Nagari)
+              Kontrol Kondisi Sensor Lapangan (3 DAS · 18 Nagari)
             </p>
           </div>
         </div>
@@ -755,13 +602,13 @@ export default function App() {
                 dbReady ? 'bg-secondary' : 'bg-waspada'
               }`}
             />
-            <span>API: {API_BASE_URL}</span>
+            <span>Server: {API_BASE_URL}</span>
           </span>
         </div>
       </header>
 
-      {/* Main Content */}
-      <main className="p-page-margin flex-1 flex flex-col gap-gutter-base">
+      {/* Main Content: Urutan 1 DAS -> 2 Tabel Checklist -> 3 Tombol Kondisi & Koneksi -> 4 Kontrol Manual */}
+      <main className="p-page-margin flex-1 flex flex-col gap-gutter-base max-w-[1280px] w-full mx-auto">
         {dbError && (
           <div
             role="alert"
@@ -771,100 +618,68 @@ export default function App() {
           </div>
         )}
 
-        <StationFilterBar
+        {/* 1. Tombol Pilihan DAS */}
+        <DasButtonStrip
           dasFilter={dasFilter}
-          zoneFilter={zoneFilter}
-          statusFilter={statusFilter}
-          search={search}
           onDasChange={setDasFilter}
-          onZoneChange={setZoneFilter}
-          onStatusChange={setStatusFilter}
+          search={search}
           onSearchChange={setSearch}
+          stations={stations}
           totalFiltered={filteredStations.length}
-          totalAll={stations.length}
         />
 
-        <OfflineSyncBar
-          queueSummary={queueSummary}
-          filteredCount={filteredStations.length}
-          isSyncing={isSyncingBatch}
-          lastBatchResult={lastBatchResult}
-          syncError={syncError}
-          onSetFilteredOffline={() => handleBulkOnlineToggle(filteredStations, false)}
-          onSetFilteredOnline={() => handleBulkOnlineToggle(filteredStations, true)}
-          onSyncAllPending={handleSyncAllPending}
-        />
-
-        <AutoSendBar
-          enabled={autoSendEnabled}
-          intervalSec={autoSendIntervalSec}
-          checkedCount={checkedCodes.size}
-          warning={autoSendWarning}
-          lastTickSummary={lastTickSummary}
-          onToggle={handleToggleAutoSend}
-          onIntervalChange={setAutoSendIntervalSec}
+        {/* 2. Tabel beserta Checklist Sensor */}
+        <StationTable
+          stations={filteredStations}
+          selectedStationCode={selectedStation?.station_code || null}
+          onSelectStation={setSelectedStationCode}
+          checkedCodes={checkedCodes}
+          onToggleCheck={handleToggleCheck}
+          onToggleCheckAllFiltered={handleToggleCheckAllFiltered}
           onClearChecked={handleClearChecked}
+          pendingByStation={queueSummary.pendingByStation}
         />
 
-        <ScenarioPresetBar
-          selectedStation={selectedStation}
-          runningScenario={runningScenario}
-          scenarioResult={scenarioResult}
-          onTriggerMultiSensorFlood={handleTriggerMultiSensorFlood}
-          onTriggerSingleSpike={handleTriggerSingleSpike}
-          onTriggerFlatline={handleTriggerFlatline}
-          onTriggerLowBattery={handleTriggerLowBattery}
+        {/* 3. Tombol Kondisi, Putus/Aktifkan Koneksi & Reset */}
+        <SimpleConditionBar
+          checkedCount={checkedCodes.size}
+          totalPendingQueue={queueSummary.totalPending}
+          runningAction={runningAction}
+          isSyncingBatch={isSyncingBatch}
+          actionFeedback={actionFeedback}
+          onTriggerCondition={handleTriggerCondition}
+          onDisconnectChecked={handleDisconnectChecked}
+          onActivateChecked={handleActivateChecked}
           onResetNormal={handleResetNormal}
         />
 
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-gutter-base items-start">
-          {/* Left / Main: Map + Table */}
-          <div className="lg:col-span-8 flex flex-col gap-gutter-base min-w-0">
-            <SimulatorMap
-              stations={filteredStations}
-              selectedStationCode={selectedStation?.station_code || null}
-              onSelectStation={setSelectedStationCode}
-            />
-
-            <StationTable
-              stations={filteredStations}
-              selectedStationCode={selectedStation?.station_code || null}
-              onSelectStation={setSelectedStationCode}
-              checkedCodes={checkedCodes}
-              onToggleCheck={handleToggleCheck}
-              onToggleCheckAllFiltered={handleToggleCheckAllFiltered}
-              pendingByStation={queueSummary.pendingByStation}
-              onToggleOnline={handleToggleStationOnline}
-            />
-          </div>
-
-          {/* Right: Selected Station Control Panel */}
-          <div className="lg:col-span-4 min-w-0">
-            <StationControlPanel
-              station={selectedStation}
-              pendingQueueCount={
-                selectedStation
-                  ? queueSummary.pendingByStation[selectedStation.station_code] || 0
-                  : 0
-              }
-              onSaveToken={handleSaveToken}
-              onSendTelemetry={handleSendTelemetry}
-              onSyncConfig={handleSyncConfig}
-              onToggleOnline={handleToggleStationOnline}
-              onSyncStationQueue={syncStationQueue}
-            />
-          </div>
-        </div>
-
-        <SentLogFeed
-          logs={sentLogs}
+        {/* 4. Kontrol Manual Kondisi Sensor */}
+        <ManualSensorControl
+          station={selectedStation}
           stations={stations}
-          isPaused={isLogsPaused}
-          pausedNewLogsCount={pausedNewLogsCount}
-          onTogglePause={handleToggleLogsPause}
-          onClearLogs={handleClearSentLogs}
-          onInspectLog={setInspectedLog}
+          onSelectStation={setSelectedStationCode}
+          onSaveToken={handleSaveToken}
+          onSendReading={handleSendReading}
+          onSyncConfig={handleSyncConfig}
         />
+
+        {/* Opsional: Riwayat Pengiriman Data dalam Drawer Tertutup */}
+        <details className="bg-surface border border-border rounded-lg p-gutter-base">
+          <summary className="cursor-pointer font-label text-label-md text-primary select-none">
+            Riwayat Pengiriman Data Sensor ({sentLogs.length} catatan terbaru)
+          </summary>
+          <div className="mt-gutter-md">
+            <SentLogFeed
+              logs={sentLogs}
+              stations={stations}
+              isPaused={isLogsPaused}
+              pausedNewLogsCount={pausedNewLogsCount}
+              onTogglePause={handleToggleLogsPause}
+              onClearLogs={handleClearSentLogs}
+              onInspectLog={setInspectedLog}
+            />
+          </div>
+        </details>
       </main>
 
       <PayloadInspectorModal

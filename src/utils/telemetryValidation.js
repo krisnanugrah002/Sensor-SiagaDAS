@@ -29,7 +29,7 @@ export function validateTelemetryInput({
   const errors = [];
 
   if (!token || !String(token).trim()) {
-    errors.push('Token perangkat wajib diisi sebelum mengirim telemetri.');
+    errors.push('Token perangkat wajib diisi sebelum mengirim data sensor.');
   }
 
   const rain = Number(rainfall_mm);
