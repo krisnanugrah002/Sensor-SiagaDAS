@@ -1,0 +1,116 @@
+import { evaluateStationVisualStatus, STATUS_META } from '../utils/stationStatus';
+
+export function StationTable({ stations, selectedStationCode, onSelectStation }) {
+  return (
+    <section
+      aria-label="Daftar Stasiun Sensor"
+      className="bg-surface border border-border rounded-lg p-gutter-base flex flex-col gap-gutter-md"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-gutter-sm">
+        <div>
+          <h2 className="font-headline text-headline-card text-primary">
+            Daftar Titik Pantau
+          </h2>
+          <p className="font-body text-body-sm text-muted">
+            Klik baris stasiun atau marker di peta untuk memilih stasiun aktif di panel kontrol.
+          </p>
+        </div>
+      </div>
+
+      <div className="w-full border border-border rounded overflow-x-auto max-h-[380px] overflow-y-auto">
+        <table className="w-full text-left border-collapse">
+          <thead className="bg-canvas border-b border-border sticky top-0 z-10">
+            <tr>
+              <th className="px-gutter-md py-gutter-sm font-label text-label-sm uppercase text-primary">
+                Kode
+              </th>
+              <th className="px-gutter-md py-gutter-sm font-label text-label-sm uppercase text-primary">
+                Nama Titik
+              </th>
+              <th className="px-gutter-md py-gutter-sm font-label text-label-sm uppercase text-primary">
+                DAS
+              </th>
+              <th className="px-gutter-md py-gutter-sm font-label text-label-sm uppercase text-primary">
+                Zona
+              </th>
+              <th className="px-gutter-md py-gutter-sm font-label text-label-sm uppercase text-primary">
+                Koneksi
+              </th>
+              <th className="px-gutter-md py-gutter-sm font-label text-label-sm uppercase text-primary">
+                Level
+              </th>
+            </tr>
+          </thead>
+
+          <tbody className="divide-y divide-border-subtle bg-surface">
+            {stations.length === 0 ? (
+              <tr>
+                <td
+                  colSpan={6}
+                  className="px-gutter-md py-gutter-lg text-center font-body text-body-md text-muted"
+                >
+                  Tidak ada stasiun yang sesuai filter.
+                </td>
+              </tr>
+            ) : (
+              stations.map((st) => {
+                const isSelected = st.station_code === selectedStationCode;
+                const visualStatus = evaluateStationVisualStatus(st);
+                const meta = STATUS_META[visualStatus] || STATUS_META.NORMAL;
+
+                return (
+                  <tr
+                    key={st.station_code}
+                    onClick={() => onSelectStation(st.station_code)}
+                    className={`cursor-pointer transition-colors duration-state-change ease-state-change ${
+                      isSelected ? 'bg-canvas' : 'hover:bg-canvas'
+                    }`}
+                  >
+                    <td className="px-gutter-md py-gutter-sm font-mono text-mono-code text-primary whitespace-nowrap">
+                      <span className="inline-flex items-center gap-1.5">
+                        {isSelected && (
+                          <span
+                            className="w-2 h-2 rounded-full bg-secondary inline-block"
+                            aria-label="Terpilih"
+                          />
+                        )}
+                        <span>{st.station_code}</span>
+                      </span>
+                    </td>
+                    <td className="px-gutter-md py-gutter-sm font-body text-body-md text-on-surface">
+                      {st.station_name}
+                    </td>
+                    <td className="px-gutter-md py-gutter-sm font-mono text-mono-code text-muted">
+                      {st.das_id}
+                    </td>
+                    <td className="px-gutter-md py-gutter-sm font-label text-label-sm text-primary">
+                      {st.zone}
+                    </td>
+                    <td className="px-gutter-md py-gutter-sm">
+                      <span
+                        className={`inline-flex items-center px-1.5 py-0.5 rounded-sm font-label text-label-sm uppercase ${
+                          st.is_online
+                            ? 'bg-surface border border-secondary text-secondary-ink'
+                            : 'bg-surface border border-awas text-awas-ink'
+                        }`}
+                      >
+                        {st.is_online ? 'ONLINE' : 'OFFLINE'}
+                      </span>
+                    </td>
+                    <td className="px-gutter-md py-gutter-sm">
+                      <span
+                        className={`inline-flex items-center px-1.5 py-0.5 rounded-sm font-label text-label-sm uppercase ${meta.badgeClass}`}
+                      >
+                        {meta.label}
+                      </span>
+                    </td>
+                  </tr>
+                );
+              })
+            )}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  );
+}
