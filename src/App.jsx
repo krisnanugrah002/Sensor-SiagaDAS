@@ -8,6 +8,7 @@ import {
   initAndSeedSensorDb,
   markOfflineRecordsStatus,
   updateStation,
+  updateStationsBulk,
 } from './db/sensorDb';
 import {
   fetchStationConfig,
@@ -16,12 +17,21 @@ import {
 } from './lib/telemetryApi';
 import { AutoSendBar } from './components/AutoSendBar';
 import { OfflineSyncBar } from './components/OfflineSyncBar';
+import { ScenarioPresetBar } from './components/ScenarioPresetBar';
 import { SimulatorMap } from './components/SimulatorMap';
 import { StationFilterBar } from './components/StationFilterBar';
 import { StationTable } from './components/StationTable';
 import { StationControlPanel } from './components/StationControlPanel';
 import { filterStations, isLocalAwasExceeded } from './utils/stationStatus';
 import { computeFluctuatedReadings } from './utils/telemetryValidation';
+import {
+  buildAwasReadingsForStation,
+  buildFlatlineBurstItems,
+  buildLowBatteryReadingsForStation,
+  isStationModifiedFromNormal,
+  MULTI_SENSOR_DAS1_CODES,
+  NORMAL_BASELINE_READINGS,
+} from './utils/scenarioPresets';
 
 function formatWibClock(date) {
   return `${new Intl.DateTimeFormat('id-ID', {
@@ -58,6 +68,9 @@ export default function App() {
   const [isSyncingBatch, setIsSyncingBatch] = useState(false);
   const [lastBatchResult, setLastBatchResult] = useState(null);
   const [syncError, setSyncError] = useState('');
+
+  const [runningScenario, setRunningScenario] = useState('');
+  const [scenarioResult, setScenarioResult] = useState(null);
 
   const stationsRef = useRef(stations);
   stationsRef.current = stations;
@@ -116,11 +129,11 @@ export default function App() {
   };
 
   const bufferReadingLocally = useCallback(
-    async (station, readings, reason) => {
+    async (station, readings, reason, options = {}) => {
       const localAlarmTriggered = isLocalAwasExceeded(station, readings);
       const localRecord = await enqueueOfflineRecord({
         station_code: station.station_code,
-        recorded_at: new Date().toISOString(),
+        recorded_at: options.recordedAt || new Date().toISOString(),
         rainfall_mm: readings.rainfall_mm,
         water_level_cm: readings.water_level_cm,
         battery_pct: readings.battery_pct,
@@ -129,6 +142,7 @@ export default function App() {
       });
 
       const updated = await updateStation(station.station_code, {
+        ...(options.stationPatch || {}),
         last_rainfall_mm: readings.rainfall_mm,
         last_water_level_cm: readings.water_level_cm,
         last_battery_pct: readings.battery_pct ?? station.last_battery_pct,
@@ -147,14 +161,17 @@ export default function App() {
   );
 
   const handleSendTelemetry = useCallback(
-    async (station, readings) => {
+    async (station, readings, options = {}) => {
       if (!station.is_online) {
-        return bufferReadingLocally(station, readings, 'OFFLINE_MODE');
+        return bufferReadingLocally(station, readings, 'OFFLINE_MODE', options);
       }
 
       try {
-        const result = await sendSingleTelemetry(station, readings);
+        const result = await sendSingleTelemetry(station, readings, {
+          recordedAt: options.recordedAt,
+        });
         const updated = await updateStation(station.station_code, {
+          ...(options.stationPatch || {}),
           last_rainfall_mm: readings.rainfall_mm,
           last_water_level_cm: readings.water_level_cm,
           last_battery_pct: readings.battery_pct ?? station.last_battery_pct,
@@ -175,7 +192,15 @@ export default function App() {
         return { queued: false, ...result };
       } catch (err) {
         if (err.isNetworkError) {
-          return bufferReadingLocally(station, readings, 'NETWORK_ERROR');
+          return bufferReadingLocally(station, readings, 'NETWORK_ERROR', options);
+        }
+        if (options.stationPatch) {
+          const updatedPatch = await updateStation(station.station_code, options.stationPatch);
+          if (updatedPatch) {
+            setStations((prev) =>
+              prev.map((s) => (s.station_code === station.station_code ? updatedPatch : s))
+            );
+          }
         }
         await appendSentLog({
           station_code: station.station_code,
@@ -420,6 +445,195 @@ export default function App() {
     }
   };
 
+  const handleTriggerMultiSensorFlood = useCallback(async () => {
+    setRunningScenario('multi_flood');
+    setScenarioResult(null);
+    const targets = stationsRef.current.filter((st) =>
+      MULTI_SENSOR_DAS1_CODES.includes(st.station_code)
+    );
+    let sentCount = 0;
+    let queuedCount = 0;
+    const alertIds = new Set();
+    const errors = [];
+
+    for (const st of targets) {
+      const readings = buildAwasReadingsForStation(st);
+      try {
+        const res = await handleSendTelemetry(st, readings);
+        if (res.queued) {
+          queuedCount += 1;
+        } else {
+          sentCount += 1;
+          if (res.responsePayload?.alert_id) {
+            alertIds.add(res.responsePayload.alert_id);
+          }
+        }
+      } catch (err) {
+        errors.push(`${st.station_code}: ${err.message}`);
+      }
+    }
+
+    const alertSummary =
+      alertIds.size > 0
+        ? `Alert validasi dipicu: #${Array.from(alertIds).join(', #')}`
+        : queuedCount > 0
+          ? 'Tersimpan di offline_queue (menunggu online/sync).'
+          : 'Tidak ada alert_id yang dikembalikan.';
+
+    setScenarioResult({
+      ok: errors.length === 0,
+      message:
+        errors.length === 0
+          ? `Banjir Multi-Sensor DAS 1 selesai (${targets.map((t) => t.station_code).join(', ')}).`
+          : `Banjir Multi-Sensor DAS 1 sebagian gagal: ${errors.join('; ')}`,
+      detail: `Terkirim: ${sentCount} · Offline: ${queuedCount} · ${alertSummary}`,
+    });
+    setRunningScenario('');
+  }, [handleSendTelemetry]);
+
+  const handleTriggerSingleSpike = useCallback(async () => {
+    if (!selectedStation) return;
+    setRunningScenario('single_spike');
+    setScenarioResult(null);
+    const readings = buildAwasReadingsForStation(selectedStation);
+
+    try {
+      const res = await handleSendTelemetry(selectedStation, readings);
+      if (res.queued) {
+        setScenarioResult({
+          ok: true,
+          message: `Lonjakan Tunggal (Anomali) ${selectedStation.station_code} direkam ke offline_queue.`,
+          detail: `rainfall=${readings.rainfall_mm}mm, water=${readings.water_level_cm}cm`,
+        });
+      } else {
+        const p = res.responsePayload;
+        setScenarioResult({
+          ok: true,
+          message: `Lonjakan Tunggal ${selectedStation.station_code} terkirim (Level: ${p.evaluated_level}).`,
+          detail: `is_anomaly_flag=${String(p.is_anomaly_flag)} · alert_id=${p.alert_id ?? 'null'}`,
+        });
+      }
+    } catch (err) {
+      setScenarioResult({
+        ok: false,
+        message: `Gagal menjalankan Lonjakan Tunggal untuk ${selectedStation.station_code}: ${err.message}`,
+      });
+    } finally {
+      setRunningScenario('');
+    }
+  }, [handleSendTelemetry, selectedStation]);
+
+  const handleTriggerFlatline = useCallback(async () => {
+    if (!selectedStation) return;
+    setRunningScenario('flatline');
+    setScenarioResult(null);
+
+    const { readings, items } = buildFlatlineBurstItems(selectedStation);
+    let sentCount = 0;
+    let queuedCount = 0;
+    const errors = [];
+
+    for (const item of items) {
+      try {
+        const res = await handleSendTelemetry(selectedStation, item.readings, {
+          recordedAt: item.recordedAt,
+          stationPatch: { flatline_locked: true },
+        });
+        if (res.queued) {
+          queuedCount += 1;
+        } else {
+          sentCount += 1;
+        }
+      } catch (err) {
+        errors.push(err.message);
+      }
+    }
+
+    setScenarioResult({
+      ok: errors.length === 0,
+      message:
+        errors.length === 0
+          ? `Injeksi Flatline ${selectedStation.station_code}: ${items.length} bacaan identik berjarak 10 detik diproses & fluktuasi Auto-Send dikunci.`
+          : `Injeksi Flatline ${selectedStation.station_code} gagal sebagian: ${errors[0]}`,
+      detail: `rainfall=${readings.rainfall_mm}mm, water=${readings.water_level_cm}cm · Terkirim=${sentCount}, Offline=${queuedCount}`,
+    });
+    setRunningScenario('');
+  }, [handleSendTelemetry, selectedStation]);
+
+  const handleTriggerLowBattery = useCallback(async () => {
+    if (!selectedStation) return;
+    setRunningScenario('low_battery');
+    setScenarioResult(null);
+    const readings = buildLowBatteryReadingsForStation(selectedStation);
+
+    try {
+      const res = await handleSendTelemetry(selectedStation, readings);
+      setScenarioResult({
+        ok: true,
+        message: res.queued
+          ? `Baterai Lemah (${readings.battery_pct}%) ${selectedStation.station_code} disimpan ke offline_queue.`
+          : `Baterai Lemah (${readings.battery_pct}%) ${selectedStation.station_code} berhasil dikirim ke SiagaDAS.`,
+        detail: `battery_pct=${readings.battery_pct}%`,
+      });
+    } catch (err) {
+      setScenarioResult({
+        ok: false,
+        message: `Gagal mengirim Baterai Lemah untuk ${selectedStation.station_code}: ${err.message}`,
+      });
+    } finally {
+      setRunningScenario('');
+    }
+  }, [handleSendTelemetry, selectedStation]);
+
+  const handleResetNormal = useCallback(async () => {
+    setRunningScenario('reset_normal');
+    setScenarioResult(null);
+
+    const snapshot = stationsRef.current;
+    const toSyncOnline = snapshot.filter(
+      (st) => st.is_online && isStationModifiedFromNormal(st)
+    );
+
+    const patchesByCode = {};
+    for (const st of snapshot) {
+      patchesByCode[st.station_code] = {
+        last_rainfall_mm: NORMAL_BASELINE_READINGS.rainfall_mm,
+        last_water_level_cm: NORMAL_BASELINE_READINGS.water_level_cm,
+        last_battery_pct: NORMAL_BASELINE_READINGS.battery_pct,
+        flatline_locked: false,
+      };
+    }
+
+    const updatedList = await updateStationsBulk(patchesByCode);
+    const updatedMap = new Map(updatedList.map((st) => [st.station_code, st]));
+    setStations((prev) => prev.map((st) => updatedMap.get(st.station_code) || st));
+
+    let syncedNormalCount = 0;
+    const errors = [];
+    for (const st of toSyncOnline) {
+      const target = updatedMap.get(st.station_code) || {
+        ...st,
+        ...patchesByCode[st.station_code],
+      };
+      try {
+        await handleSendTelemetry(target, NORMAL_BASELINE_READINGS);
+        syncedNormalCount += 1;
+      } catch (err) {
+        errors.push(`${st.station_code}: ${err.message}`);
+      }
+    }
+
+    setScenarioResult({
+      ok: errors.length === 0,
+      message:
+        errors.length === 0
+          ? `Reset Normal selesai untuk ${snapshot.length} titik pantau (kunci Flatline dibuka).`
+          : `Reset Normal lokal selesai, sebagian pengiriman normal gagal: ${errors.join('; ')}`,
+      detail: `Sync normal ke server: ${syncedNormalCount}/${toSyncOnline.length} titik online yang berubah`,
+    });
+    setRunningScenario('');
+  }, [handleSendTelemetry]);
+
   useEffect(() => {
     if (!autoSendEnabled) {
       return undefined;
@@ -540,6 +754,17 @@ export default function App() {
           onToggle={handleToggleAutoSend}
           onIntervalChange={setAutoSendIntervalSec}
           onClearChecked={handleClearChecked}
+        />
+
+        <ScenarioPresetBar
+          selectedStation={selectedStation}
+          runningScenario={runningScenario}
+          scenarioResult={scenarioResult}
+          onTriggerMultiSensorFlood={handleTriggerMultiSensorFlood}
+          onTriggerSingleSpike={handleTriggerSingleSpike}
+          onTriggerFlatline={handleTriggerFlatline}
+          onTriggerLowBattery={handleTriggerLowBattery}
+          onResetNormal={handleResetNormal}
         />
 
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-gutter-base items-start">

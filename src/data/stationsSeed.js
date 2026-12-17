@@ -90,6 +90,7 @@ export function buildInitialStationsSeed() {
       last_water_level_cm: 65,
       last_battery_pct: 95,
       local_alarm_active: false,
+      flatline_locked: false,
       threshold_cache: thresholdCache,
       last_synced_at: null,
     };

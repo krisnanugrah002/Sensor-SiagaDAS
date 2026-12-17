@@ -38,10 +38,11 @@ async function fetchWithNetworkFlag(url, options) {
   }
 }
 
-export async function sendSingleTelemetry(station, readings) {
+export async function sendSingleTelemetry(station, readings, options = {}) {
+  const recordedAt = options.recordedAt || new Date().toISOString();
   const requestBody = {
     station_code: station.station_code,
-    recorded_at: new Date().toISOString(),
+    recorded_at: recordedAt,
     rainfall_mm: readings.rainfall_mm,
     water_level_cm: readings.water_level_cm,
     battery_pct: readings.battery_pct,

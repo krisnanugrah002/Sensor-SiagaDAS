@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { evaluateStationVisualStatus, STATUS_META } from '../utils/stationStatus';
 import {
   convertDisplayToWaterCm,
@@ -19,6 +19,8 @@ export function StationControlPanel({
   const [tokenNotice, setTokenNotice] = useState('');
 
   const [waterUnit, setWaterUnit] = useState('cm');
+  const waterUnitRef = useRef(waterUnit);
+  waterUnitRef.current = waterUnit;
   const [rainfallInput, setRainfallInput] = useState('0');
   const [waterInput, setWaterInput] = useState('65');
   const [batteryInput, setBatteryInput] = useState('95');
@@ -35,12 +37,25 @@ export function StationControlPanel({
     }
     setTokenInput(station.token || '');
     setTokenNotice('');
-    setRainfallInput(String(station.last_rainfall_mm ?? 0));
-    setWaterInput(convertWaterCmToDisplay(station.last_water_level_cm ?? 65, waterUnit));
-    setBatteryInput(String(station.last_battery_pct ?? 95));
     setValidationErrors([]);
     setSendFeedback(null);
   }, [station?.station_code]);
+
+  useEffect(() => {
+    if (!station) {
+      return;
+    }
+    setRainfallInput(String(station.last_rainfall_mm ?? 0));
+    setWaterInput(
+      convertWaterCmToDisplay(station.last_water_level_cm ?? 65, waterUnitRef.current)
+    );
+    setBatteryInput(String(station.last_battery_pct ?? 95));
+  }, [
+    station?.station_code,
+    station?.last_rainfall_mm,
+    station?.last_water_level_cm,
+    station?.last_battery_pct,
+  ]);
 
   if (!station) {
     return (
@@ -184,13 +199,18 @@ export function StationControlPanel({
       {/* Header Stasiun Aktif */}
       <div className="pb-gutter-md border-b border-border flex items-start justify-between gap-gutter-sm">
         <div className="min-w-0">
-          <div className="flex items-center gap-gutter-xs">
+          <div className="flex items-center gap-gutter-xs flex-wrap">
             <span className="px-gutter-sm py-0.5 bg-canvas border border-border rounded-sm font-mono text-mono-code text-primary">
               {station.station_code}
             </span>
             <span className="px-gutter-sm py-0.5 bg-canvas border border-border rounded-sm font-label text-label-sm text-primary">
               {station.zone}
             </span>
+            {station.flatline_locked && (
+              <span className="px-gutter-sm py-0.5 bg-siaga text-on-siaga rounded-sm font-label text-label-sm uppercase">
+                FLATLINE DIKUNCI
+              </span>
+            )}
           </div>
           <h2 className="mt-gutter-sm font-headline text-headline-card text-primary">
             {station.station_name}

@@ -97,6 +97,29 @@ export async function updateStation(stationCode, patch) {
   return updated;
 }
 
+export async function updateStationsBulk(patchesByCode) {
+  const entries = Object.entries(patchesByCode || {});
+  if (entries.length === 0) {
+    return [];
+  }
+  const db = await getSensorDb();
+  const tx = db.transaction('stations', 'readwrite');
+  const store = tx.objectStore('stations');
+  const updatedList = [];
+
+  for (const [stationCode, patch] of entries) {
+    const current = await store.get(stationCode);
+    if (current) {
+      const updated = { ...current, ...patch };
+      await store.put(updated);
+      updatedList.push(updated);
+    }
+  }
+
+  await tx.done;
+  return updatedList;
+}
+
 export async function resetStationsToSeed() {
   const db = await getSensorDb();
   const seedStations = buildInitialStationsSeed();

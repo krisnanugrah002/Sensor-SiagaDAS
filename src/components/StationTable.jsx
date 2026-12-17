@@ -123,6 +123,18 @@ export function StationTable({
                             Antrean: {pendingCount}
                           </span>
                         )}
+                        {st.flatline_locked && (
+                          <span className="px-1.5 py-0.5 rounded-sm bg-canvas border border-primary text-primary font-label text-label-sm uppercase">
+                            Flatline
+                          </span>
+                        )}
+                        {st.last_battery_pct !== null &&
+                          st.last_battery_pct !== undefined &&
+                          Number(st.last_battery_pct) <= 20 && (
+                            <span className="px-1.5 py-0.5 rounded-sm bg-waspada text-on-waspada font-label text-label-sm tabular-nums">
+                              Baterai {st.last_battery_pct}%
+                            </span>
+                          )}
                       </div>
                     </td>
                     <td className="px-gutter-md py-gutter-sm font-mono text-mono-code text-muted">

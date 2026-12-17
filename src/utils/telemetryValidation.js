@@ -73,6 +73,15 @@ export function computeFluctuatedReadings(station, rng = Math.random) {
     station?.last_battery_pct !== null && station?.last_battery_pct !== undefined
       ? Number(station.last_battery_pct)
       : 95;
+  const clampedBattery = Math.min(100, Math.max(0, Math.round(baseBattery)));
+
+  if (station?.flatline_locked) {
+    return {
+      rainfall_mm: Math.max(0, Math.round(baseRain * 100) / 100),
+      water_level_cm: Math.max(0, Math.round(baseWater * 100) / 100),
+      battery_pct: clampedBattery,
+    };
+  }
 
   const rainDelta = (rng() * 1.6 - 0.8);
   const waterDelta = (rng() * 6.0 - 3.0);
@@ -83,6 +92,6 @@ export function computeFluctuatedReadings(station, rng = Math.random) {
   return {
     rainfall_mm: nextRain,
     water_level_cm: nextWater,
-    battery_pct: Math.min(100, Math.max(0, Math.round(baseBattery))),
+    battery_pct: clampedBattery,
   };
 }
