@@ -459,7 +459,9 @@ export default function App() {
     for (const st of targets) {
       const readings = buildAwasReadingsForStation(st);
       try {
-        const res = await handleSendTelemetry(st, readings);
+        const res = await handleSendTelemetry(st, readings, {
+          stationPatch: { flatline_locked: false },
+        });
         if (res.queued) {
           queuedCount += 1;
         } else {
@@ -498,7 +500,9 @@ export default function App() {
     const readings = buildAwasReadingsForStation(selectedStation);
 
     try {
-      const res = await handleSendTelemetry(selectedStation, readings);
+      const res = await handleSendTelemetry(selectedStation, readings, {
+        stationPatch: { flatline_locked: false },
+      });
       if (res.queued) {
         setScenarioResult({
           ok: true,
