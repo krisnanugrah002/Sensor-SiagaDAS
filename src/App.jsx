@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { API_BASE_URL } from './config/env';
-import { initAndSeedSensorDb, updateStation } from './db/sensorDb';
+import { appendSentLog, initAndSeedSensorDb, updateStation } from './db/sensorDb';
+import { fetchStationConfig, sendSingleTelemetry } from './lib/telemetryApi';
 import { SimulatorMap } from './components/SimulatorMap';
 import { StationFilterBar } from './components/StationFilterBar';
 import { StationTable } from './components/StationTable';
@@ -61,6 +62,63 @@ export default function App() {
         prev.map((s) => (s.station_code === stationCode ? updated : s))
       );
     }
+  };
+
+  const handleSendTelemetry = async (station, readings) => {
+    try {
+      const result = await sendSingleTelemetry(station, readings);
+      const updated = await updateStation(station.station_code, {
+        last_rainfall_mm: readings.rainfall_mm,
+        last_water_level_cm: readings.water_level_cm,
+        last_battery_pct: readings.battery_pct ?? station.last_battery_pct,
+        last_synced_at: result.responsePayload.ingested_at,
+      });
+      if (updated) {
+        setStations((prev) =>
+          prev.map((s) => (s.station_code === station.station_code ? updated : s))
+        );
+      }
+      await appendSentLog({
+        station_code: station.station_code,
+        endpoint: '/telemetry',
+        http_status: result.status,
+        request_payload: result.requestPayload,
+        response_payload: result.responsePayload,
+      });
+      return result;
+    } catch (err) {
+      await appendSentLog({
+        station_code: station.station_code,
+        endpoint: '/telemetry',
+        http_status: err.status || 0,
+        request_payload: err.requestPayload || null,
+        response_payload: err.responsePayload || { error: { message: err.message } },
+      });
+      throw err;
+    }
+  };
+
+  const handleSyncConfig = async (station) => {
+    const cfg = await fetchStationConfig(station);
+    if (cfg.threshold) {
+      const updated = await updateStation(station.station_code, {
+        threshold_cache: {
+          waspada_rain_mm: cfg.threshold.waspada_rain_mm,
+          siaga_rain_mm: cfg.threshold.siaga_rain_mm,
+          awas_rain_mm: cfg.threshold.awas_rain_mm,
+          waspada_water_cm: cfg.threshold.waspada_water_cm,
+          siaga_water_cm: cfg.threshold.siaga_water_cm,
+          awas_water_cm: cfg.threshold.awas_water_cm,
+        },
+        last_synced_at: new Date().toISOString(),
+      });
+      if (updated) {
+        setStations((prev) =>
+          prev.map((s) => (s.station_code === station.station_code ? updated : s))
+        );
+      }
+    }
+    return cfg;
   };
 
   return (
@@ -143,6 +201,8 @@ export default function App() {
             <StationControlPanel
               station={selectedStation}
               onSaveToken={handleSaveToken}
+              onSendTelemetry={handleSendTelemetry}
+              onSyncConfig={handleSyncConfig}
             />
           </div>
         </div>

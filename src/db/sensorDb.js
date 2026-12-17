@@ -108,3 +108,32 @@ export async function resetStationsToSeed() {
   await tx.done;
   return getAllStations();
 }
+
+export async function appendSentLog(logEntry, maxEntries = 50) {
+  const db = await getSensorDb();
+  const entry = {
+    ...logEntry,
+    created_at: logEntry.created_at || new Date().toISOString(),
+  };
+  await db.add('sent_logs', entry);
+
+  const allLogs = await db.getAll('sent_logs');
+  if (allLogs.length > maxEntries) {
+    const sorted = [...allLogs].sort((a, b) => a.log_id - b.log_id);
+    const excess = sorted.slice(0, allLogs.length - maxEntries);
+    const tx = db.transaction('sent_logs', 'readwrite');
+    const store = tx.objectStore('sent_logs');
+    for (const oldLog of excess) {
+      await store.delete(oldLog.log_id);
+    }
+    await tx.done;
+  }
+
+  return entry;
+}
+
+export async function getLatestSentLogs(limit = 50) {
+  const db = await getSensorDb();
+  const allLogs = await db.getAll('sent_logs');
+  return allLogs.sort((a, b) => b.log_id - a.log_id).slice(0, limit);
+}

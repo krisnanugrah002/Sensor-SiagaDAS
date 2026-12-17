@@ -1,14 +1,42 @@
 import { useEffect, useState } from 'react';
 import { evaluateStationVisualStatus, STATUS_META } from '../utils/stationStatus';
+import {
+  convertDisplayToWaterCm,
+  convertWaterCmToDisplay,
+  validateTelemetryInput,
+} from '../utils/telemetryValidation';
 
-export function StationControlPanel({ station, onSaveToken }) {
+export function StationControlPanel({
+  station,
+  onSaveToken,
+  onSendTelemetry,
+  onSyncConfig,
+}) {
   const [tokenInput, setTokenInput] = useState('');
-  const [savedNotice, setSavedNotice] = useState('');
+  const [tokenNotice, setTokenNotice] = useState('');
+
+  const [waterUnit, setWaterUnit] = useState('cm');
+  const [rainfallInput, setRainfallInput] = useState('0');
+  const [waterInput, setWaterInput] = useState('65');
+  const [batteryInput, setBatteryInput] = useState('95');
+
+  const [validationErrors, setValidationErrors] = useState([]);
+  const [sendFeedback, setSendFeedback] = useState(null);
+  const [isSending, setIsSending] = useState(false);
+  const [isSyncingConfig, setIsSyncingConfig] = useState(false);
 
   useEffect(() => {
-    setTokenInput(station?.token || '');
-    setSavedNotice('');
-  }, [station?.station_code, station?.token]);
+    if (!station) {
+      return;
+    }
+    setTokenInput(station.token || '');
+    setTokenNotice('');
+    setRainfallInput(String(station.last_rainfall_mm ?? 0));
+    setWaterInput(convertWaterCmToDisplay(station.last_water_level_cm ?? 65, waterUnit));
+    setBatteryInput(String(station.last_battery_pct ?? 95));
+    setValidationErrors([]);
+    setSendFeedback(null);
+  }, [station?.station_code]);
 
   if (!station) {
     return (
@@ -17,7 +45,7 @@ export function StationControlPanel({ station, onSaveToken }) {
           Panel Kontrol Stasiun
         </h2>
         <p className="mt-gutter-sm font-body text-body-sm text-muted">
-          Pilih salah satu titik pantau pada peta atau tabel untuk melihat konfigurasi dan token perangkat.
+          Pilih salah satu titik pantau pada peta atau tabel untuk mengirim telemetri dan mengelola token perangkat.
         </p>
       </aside>
     );
@@ -27,14 +55,87 @@ export function StationControlPanel({ station, onSaveToken }) {
   const meta = STATUS_META[visualStatus] || STATUS_META.NORMAL;
   const threshold = station.threshold_cache;
 
+  const handleUnitChange = (nextUnit) => {
+    if (nextUnit === waterUnit) {
+      return;
+    }
+    const currentCm = convertDisplayToWaterCm(waterInput, waterUnit);
+    if (!Number.isNaN(currentCm)) {
+      setWaterInput(convertWaterCmToDisplay(currentCm, nextUnit));
+    }
+    setWaterUnit(nextUnit);
+  };
+
   const handleTokenSubmit = async (e) => {
     e.preventDefault();
     const cleaned = tokenInput.trim();
     if (!cleaned) {
+      setTokenNotice('Token tidak boleh kosong.');
       return;
     }
     await onSaveToken(station.station_code, cleaned);
-    setSavedNotice('Token perangkat tersimpan di IndexedDB.');
+    setTokenNotice('Token perangkat tersimpan.');
+  };
+
+  const handleSendSubmit = async (e) => {
+    e.preventDefault();
+    setValidationErrors([]);
+    setSendFeedback(null);
+
+    const waterCm = convertDisplayToWaterCm(waterInput, waterUnit);
+    const check = validateTelemetryInput({
+      rainfall_mm: rainfallInput,
+      water_level_cm: waterCm,
+      battery_pct: batteryInput,
+      token: tokenInput.trim(),
+    });
+
+    if (!check.valid) {
+      setValidationErrors(check.errors);
+      return;
+    }
+
+    setIsSending(true);
+    try {
+      const stationWithCurrentToken =
+        tokenInput.trim() !== station.token
+          ? { ...station, token: tokenInput.trim() }
+          : station;
+      if (tokenInput.trim() !== station.token) {
+        await onSaveToken(station.station_code, tokenInput.trim());
+      }
+      const result = await onSendTelemetry(stationWithCurrentToken, check.payload);
+      setSendFeedback({
+        ok: true,
+        message: `Terkirim (ID #${result.responsePayload.telemetry_id}) · Level: ${result.responsePayload.evaluated_level}`,
+      });
+    } catch (err) {
+      setSendFeedback({
+        ok: false,
+        message: err.message || 'Gagal mengirim telemetri.',
+      });
+    } finally {
+      setIsSending(false);
+    }
+  };
+
+  const handleSyncConfigClick = async () => {
+    setSendFeedback(null);
+    setIsSyncingConfig(true);
+    try {
+      const cfg = await onSyncConfig(station);
+      setSendFeedback({
+        ok: true,
+        message: `Konfigurasi & ambang versi #${cfg.threshold?.version_no ?? '-'} tersinkron dari server.`,
+      });
+    } catch (err) {
+      setSendFeedback({
+        ok: false,
+        message: err.message || 'Gagal menyinkronkan konfigurasi server.',
+      });
+    } finally {
+      setIsSyncingConfig(false);
+    }
   };
 
   return (
@@ -68,27 +169,138 @@ export function StationControlPanel({ station, onSaveToken }) {
         </span>
       </div>
 
-      {/* Ringkasan Bacaan Terakhir */}
-      <div className="grid grid-cols-3 gap-gutter-sm">
-        <div className="p-gutter-sm bg-canvas border border-border-subtle rounded-sm">
-          <div className="font-label text-label-sm text-muted">Tinggi Air</div>
-          <div className="mt-0.5 font-mono text-mono-code text-primary tabular-nums">
-            {station.last_water_level_cm} cm
+      {/* Form Input & Pengiriman Telemetri Tunggal (SN2.1 & SN2.2) */}
+      <form onSubmit={handleSendSubmit} noValidate className="flex flex-col gap-gutter-sm">
+        <div className="flex items-center justify-between">
+          <h3 className="font-label text-label-lg text-primary">
+            Kontrol Telemetri Tunggal
+          </h3>
+
+          {/* Toggle Satuan cm | m */}
+          <div
+            role="group"
+            aria-label="Satuan tinggi muka air"
+            className="inline-flex border border-border rounded-sm overflow-hidden bg-surface"
+          >
+            <button
+              type="button"
+              onClick={() => handleUnitChange('cm')}
+              className={`h-7 px-gutter-sm font-label text-label-sm transition-colors duration-state-change ease-state-change ${
+                waterUnit === 'cm'
+                  ? 'bg-primary text-on-primary'
+                  : 'bg-surface text-primary hover:bg-canvas'
+              }`}
+            >
+              cm
+            </button>
+            <button
+              type="button"
+              onClick={() => handleUnitChange('m')}
+              className={`h-7 px-gutter-sm font-label text-label-sm border-l border-border transition-colors duration-state-change ease-state-change ${
+                waterUnit === 'm'
+                  ? 'bg-primary text-on-primary'
+                  : 'bg-surface text-primary hover:bg-canvas'
+              }`}
+            >
+              m
+            </button>
           </div>
         </div>
-        <div className="p-gutter-sm bg-canvas border border-border-subtle rounded-sm">
-          <div className="font-label text-label-sm text-muted">Curah Hujan</div>
-          <div className="mt-0.5 font-mono text-mono-code text-primary tabular-nums">
-            {station.last_rainfall_mm} mm
+
+        {validationErrors.length > 0 && (
+          <div
+            role="alert"
+            className="p-gutter-sm rounded-sm border border-awas bg-canvas text-awas-ink font-body text-body-sm flex flex-col gap-0.5"
+          >
+            {validationErrors.map((msg) => (
+              <div key={msg}>• {msg}</div>
+            ))}
           </div>
-        </div>
-        <div className="p-gutter-sm bg-canvas border border-border-subtle rounded-sm">
-          <div className="font-label text-label-sm text-muted">Baterai</div>
-          <div className="mt-0.5 font-mono text-mono-code text-primary tabular-nums">
-            {station.last_battery_pct}%
+        )}
+
+        {sendFeedback && (
+          <div
+            role="status"
+            className={`p-gutter-sm rounded-sm border font-body text-body-sm ${
+              sendFeedback.ok
+                ? 'border-secondary bg-canvas text-secondary-ink'
+                : 'border-awas bg-canvas text-awas-ink'
+            }`}
+          >
+            {sendFeedback.message}
           </div>
+        )}
+
+        <div className="flex flex-col gap-gutter-xs">
+          <label htmlFor="input-rainfall" className="font-label text-label-sm text-primary">
+            Curah Hujan (mm)
+          </label>
+          <input
+            id="input-rainfall"
+            type="number"
+            step="0.1"
+            value={rainfallInput}
+            onChange={(e) => setRainfallInput(e.target.value)}
+            className="h-9 px-gutter-sm rounded-sm border border-border bg-surface font-mono text-mono-code text-primary focus:outline-none focus:border-secondary"
+          />
         </div>
-      </div>
+
+        <div className="flex flex-col gap-gutter-xs">
+          <label htmlFor="input-water-level" className="font-label text-label-sm text-primary">
+            Tinggi Muka Air ({waterUnit})
+          </label>
+          <input
+            id="input-water-level"
+            type="number"
+            step={waterUnit === 'm' ? '0.01' : '1'}
+            value={waterInput}
+            onChange={(e) => setWaterInput(e.target.value)}
+            className="h-9 px-gutter-sm rounded-sm border border-border bg-surface font-mono text-mono-code text-primary focus:outline-none focus:border-secondary"
+          />
+          {waterUnit === 'm' && !Number.isNaN(convertDisplayToWaterCm(waterInput, 'm')) && (
+            <span className="font-body text-body-sm text-muted tabular-nums">
+              Nilai dikirim ke server: {convertDisplayToWaterCm(waterInput, 'm')} cm
+            </span>
+          )}
+        </div>
+
+        <div className="flex flex-col gap-gutter-xs">
+          <label htmlFor="input-battery" className="font-label text-label-sm text-primary">
+            Baterai (0–100%)
+          </label>
+          <input
+            id="input-battery"
+            type="number"
+            step="1"
+            value={batteryInput}
+            onChange={(e) => setBatteryInput(e.target.value)}
+            className="h-9 px-gutter-sm rounded-sm border border-border bg-surface font-mono text-mono-code text-primary focus:outline-none focus:border-secondary"
+          />
+        </div>
+
+        <button
+          type="submit"
+          disabled={isSending}
+          className="mt-gutter-xs h-10 px-gutter-base rounded-sm bg-secondary text-on-secondary font-label text-label-md hover:bg-primary hover:text-on-primary disabled:opacity-60 transition-colors duration-state-change ease-state-change inline-flex items-center justify-center gap-gutter-xs"
+        >
+          <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
+            send
+          </span>
+          <span>{isSending ? 'Mengirim...' : 'Kirim Telemetri Sekarang'}</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={handleSyncConfigClick}
+          disabled={isSyncingConfig}
+          className="h-9 px-gutter-md rounded-sm border border-border bg-surface text-primary font-label text-label-sm hover:bg-canvas disabled:opacity-60 transition-colors duration-state-change ease-state-change inline-flex items-center justify-center gap-gutter-xs"
+        >
+          <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
+            sync
+          </span>
+          <span>{isSyncingConfig ? 'Menyinkronkan...' : 'Sinkronkan Ambang Server'}</span>
+        </button>
+      </form>
 
       {/* Ambang Batas Lokal */}
       {threshold && (
@@ -120,7 +332,7 @@ export function StationControlPanel({ station, onSaveToken }) {
         />
         <div className="flex items-center justify-between gap-gutter-sm">
           <span className="font-body text-body-sm text-secondary-ink">
-            {savedNotice}
+            {tokenNotice}
           </span>
           <button
             type="submit"
