@@ -161,6 +161,11 @@ export async function getLatestSentLogs(limit = 50) {
   return allLogs.sort((a, b) => b.log_id - a.log_id).slice(0, limit);
 }
 
+export async function clearSentLogs() {
+  const db = await getSensorDb();
+  await db.clear('sent_logs');
+}
+
 export async function enqueueOfflineRecord({
   station_code,
   recorded_at,

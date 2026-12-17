@@ -2,7 +2,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { API_BASE_URL } from './config/env';
 import {
   appendSentLog,
+  clearSentLogs,
   enqueueOfflineRecord,
+  getLatestSentLogs,
   getOfflineQueueSummary,
   getPendingOfflineRecords,
   initAndSeedSensorDb,
@@ -17,11 +19,14 @@ import {
 } from './lib/telemetryApi';
 import { AutoSendBar } from './components/AutoSendBar';
 import { OfflineSyncBar } from './components/OfflineSyncBar';
+import { PayloadInspectorModal } from './components/PayloadInspectorModal';
 import { ScenarioPresetBar } from './components/ScenarioPresetBar';
+import { SentLogFeed } from './components/SentLogFeed';
 import { SimulatorMap } from './components/SimulatorMap';
 import { StationFilterBar } from './components/StationFilterBar';
 import { StationTable } from './components/StationTable';
 import { StationControlPanel } from './components/StationControlPanel';
+import { MAX_SENT_LOGS } from './utils/sentLogUtils';
 import { filterStations, isLocalAwasExceeded } from './utils/stationStatus';
 import { computeFluctuatedReadings } from './utils/telemetryValidation';
 import {
@@ -72,14 +77,55 @@ export default function App() {
   const [runningScenario, setRunningScenario] = useState('');
   const [scenarioResult, setScenarioResult] = useState(null);
 
+  const [sentLogs, setSentLogs] = useState([]);
+  const [isLogsPaused, setIsLogsPaused] = useState(false);
+  const [pausedNewLogsCount, setPausedNewLogsCount] = useState(0);
+  const [inspectedLog, setInspectedLog] = useState(null);
+
   const stationsRef = useRef(stations);
   stationsRef.current = stations;
   const checkedCodesRef = useRef(checkedCodes);
   checkedCodesRef.current = checkedCodes;
+  const isLogsPausedRef = useRef(isLogsPaused);
+  isLogsPausedRef.current = isLogsPaused;
 
   const refreshQueueSummary = useCallback(async () => {
     const summary = await getOfflineQueueSummary();
     setQueueSummary(summary);
+  }, []);
+
+  const refreshSentLogs = useCallback(async () => {
+    const latest = await getLatestSentLogs(MAX_SENT_LOGS);
+    setSentLogs(latest);
+  }, []);
+
+  const recordSentLog = useCallback(
+    async (entry) => {
+      await appendSentLog(entry, MAX_SENT_LOGS);
+      if (isLogsPausedRef.current) {
+        setPausedNewLogsCount((prev) => prev + 1);
+      } else {
+        await refreshSentLogs();
+      }
+    },
+    [refreshSentLogs]
+  );
+
+  const handleToggleLogsPause = useCallback(async () => {
+    if (isLogsPausedRef.current) {
+      setIsLogsPaused(false);
+      setPausedNewLogsCount(0);
+      await refreshSentLogs();
+    } else {
+      setIsLogsPaused(true);
+    }
+  }, [refreshSentLogs]);
+
+  const handleClearSentLogs = useCallback(async () => {
+    await clearSentLogs();
+    setSentLogs([]);
+    setPausedNewLogsCount(0);
+    setInspectedLog(null);
   }, []);
 
   useEffect(() => {
@@ -88,7 +134,7 @@ export default function App() {
       .then(async (res) => {
         if (!active) return;
         setStations(res.stations);
-        await refreshQueueSummary();
+        await Promise.all([refreshQueueSummary(), refreshSentLogs()]);
         setDbReady(true);
       })
       .catch((err) => {
@@ -98,7 +144,7 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [refreshQueueSummary]);
+  }, [refreshQueueSummary, refreshSentLogs]);
 
   const filteredStations = useMemo(
     () =>
@@ -182,7 +228,7 @@ export default function App() {
             prev.map((s) => (s.station_code === station.station_code ? updated : s))
           );
         }
-        await appendSentLog({
+        await recordSentLog({
           station_code: station.station_code,
           endpoint: '/telemetry',
           http_status: result.status,
@@ -202,7 +248,7 @@ export default function App() {
             );
           }
         }
-        await appendSentLog({
+        await recordSentLog({
           station_code: station.station_code,
           endpoint: '/telemetry',
           http_status: err.status || 0,
@@ -212,7 +258,7 @@ export default function App() {
         throw err;
       }
     },
-    [bufferReadingLocally]
+    [bufferReadingLocally, recordSentLog]
   );
 
   const syncStationQueue = useCallback(
@@ -245,7 +291,7 @@ export default function App() {
             prev.map((s) => (s.station_code === station.station_code ? updated : s))
           );
         }
-        await appendSentLog({
+        await recordSentLog({
           station_code: station.station_code,
           endpoint: '/telemetry/batch',
           http_status: result.status,
@@ -260,7 +306,7 @@ export default function App() {
         return result.summary;
       } catch (err) {
         await markOfflineRecordsStatus(localIds, 'FAILED');
-        await appendSentLog({
+        await recordSentLog({
           station_code: station.station_code,
           endpoint: '/telemetry/batch',
           http_status: err.status || 0,
@@ -271,7 +317,7 @@ export default function App() {
         throw err;
       }
     },
-    [refreshQueueSummary]
+    [recordSentLog, refreshQueueSummary]
   );
 
   const handleToggleStationOnline = useCallback(
@@ -809,7 +855,22 @@ export default function App() {
             />
           </div>
         </div>
+
+        <SentLogFeed
+          logs={sentLogs}
+          stations={stations}
+          isPaused={isLogsPaused}
+          pausedNewLogsCount={pausedNewLogsCount}
+          onTogglePause={handleToggleLogsPause}
+          onClearLogs={handleClearSentLogs}
+          onInspectLog={setInspectedLog}
+        />
       </main>
+
+      <PayloadInspectorModal
+        log={inspectedLog}
+        onClose={() => setInspectedLog(null)}
+      />
     </div>
   );
 }
