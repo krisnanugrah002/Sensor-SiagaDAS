@@ -113,8 +113,10 @@ export function StationControlPanel({
         setSendFeedback({
           ok: true,
           buffered: true,
-          message:
-            result.reason === 'NETWORK_ERROR'
+          isLocalEdge: Boolean(result.localRecord?.local_alarm_triggered),
+          message: result.localRecord?.local_alarm_triggered
+            ? `LOCAL_EDGE AKTIF — Ambang AWAS terlampaui saat offline; direkam ke offline_queue (#${result.localRecord.local_id}, local_alarm_triggered = true).`
+            : result.reason === 'NETWORK_ERROR'
               ? `Jaringan ke server putus — disimpan ke offline_queue (#${result.localRecord.local_id}, buffered = true).`
               : `Mode OFFLINE — disimpan ke offline_queue (#${result.localRecord.local_id}, buffered = true).`,
         });
@@ -207,6 +209,18 @@ export function StationControlPanel({
 
       {/* Toggle Mode Online / Offline + Info Antrean Stasiun (SN4.1) */}
       <div className="p-gutter-sm bg-canvas border border-border-subtle rounded-sm flex flex-col gap-gutter-sm">
+        {station.local_alarm_active && (
+          <div
+            role="status"
+            className="px-gutter-sm py-gutter-xs rounded-sm bg-awas text-awas-foreground font-label text-label-sm flex items-center gap-gutter-xs"
+          >
+            <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
+              warning
+            </span>
+            <span>LOCAL_EDGE AKTIF · Ambang AWAS lokal terpicu saat offline</span>
+          </div>
+        )}
+
         <div className="flex items-center justify-between gap-gutter-sm">
           <div>
             <div className="font-label text-label-sm text-primary">
@@ -301,9 +315,11 @@ export function StationControlPanel({
             className={`p-gutter-sm rounded-sm border font-body text-body-sm ${
               !sendFeedback.ok
                 ? 'border-awas bg-canvas text-awas-ink'
-                : sendFeedback.buffered
-                  ? 'border-siaga bg-canvas text-siaga-ink'
-                  : 'border-secondary bg-canvas text-secondary-ink'
+                : sendFeedback.isLocalEdge
+                  ? 'border-awas bg-awas text-awas-foreground font-label'
+                  : sendFeedback.buffered
+                    ? 'border-siaga bg-canvas text-siaga-ink'
+                    : 'border-secondary bg-canvas text-secondary-ink'
             }`}
           >
             {sendFeedback.message}

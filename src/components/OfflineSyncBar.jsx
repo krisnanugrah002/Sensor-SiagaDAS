@@ -90,6 +90,11 @@ export function OfflineSyncBar({
           <span>total_records: <strong>{lastBatchResult.total_records}</strong></span>
           <span>inserted_count: <strong>{lastBatchResult.inserted_count}</strong></span>
           <span>duplicate_count: <strong>{lastBatchResult.duplicate_count}</strong></span>
+          {lastBatchResult.local_edge_alerts_created?.length > 0 && (
+            <span className="px-1.5 py-0.5 rounded-sm bg-awas text-awas-foreground font-label text-label-sm">
+              LOCAL_EDGE tercatat: {lastBatchResult.local_edge_alerts_created.length} insiden
+            </span>
+          )}
         </div>
       )}
     </section>

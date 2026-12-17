@@ -25,11 +25,21 @@ export const STATUS_META = {
     badgeClass: 'bg-surface border border-awas text-awas-ink',
   },
   LOCAL_EDGE: {
-    label: 'LOCAL_EDGE',
+    label: 'LOCAL_EDGE AKTIF',
     markerColor: '#E76F51',
     badgeClass: 'bg-awas text-awas-foreground',
   },
 };
+
+export function isLocalAwasExceeded(station, readings) {
+  const t = station?.threshold_cache;
+  if (!t || !readings) {
+    return false;
+  }
+  const rain = Number(readings.rainfall_mm ?? 0);
+  const water = Number(readings.water_level_cm ?? 0);
+  return rain >= Number(t.awas_rain_mm) || water >= Number(t.awas_water_cm);
+}
 
 export function evaluateStationVisualStatus(station) {
   if (!station) {

@@ -20,7 +20,7 @@ import { SimulatorMap } from './components/SimulatorMap';
 import { StationFilterBar } from './components/StationFilterBar';
 import { StationTable } from './components/StationTable';
 import { StationControlPanel } from './components/StationControlPanel';
-import { filterStations } from './utils/stationStatus';
+import { filterStations, isLocalAwasExceeded } from './utils/stationStatus';
 import { computeFluctuatedReadings } from './utils/telemetryValidation';
 
 function formatWibClock(date) {
@@ -117,6 +117,7 @@ export default function App() {
 
   const bufferReadingLocally = useCallback(
     async (station, readings, reason) => {
+      const localAlarmTriggered = isLocalAwasExceeded(station, readings);
       const localRecord = await enqueueOfflineRecord({
         station_code: station.station_code,
         recorded_at: new Date().toISOString(),
@@ -124,13 +125,14 @@ export default function App() {
         water_level_cm: readings.water_level_cm,
         battery_pct: readings.battery_pct,
         buffered: true,
-        local_alarm_triggered: false,
+        local_alarm_triggered: localAlarmTriggered,
       });
 
       const updated = await updateStation(station.station_code, {
         last_rainfall_mm: readings.rainfall_mm,
         last_water_level_cm: readings.water_level_cm,
         last_battery_pct: readings.battery_pct ?? station.last_battery_pct,
+        local_alarm_active: station.local_alarm_active || localAlarmTriggered,
       });
       if (updated) {
         setStations((prev) =>
@@ -192,6 +194,16 @@ export default function App() {
     async (station) => {
       const pendingRecords = await getPendingOfflineRecords(station.station_code);
       if (pendingRecords.length === 0) {
+        if (station.local_alarm_active) {
+          const cleared = await updateStation(station.station_code, {
+            local_alarm_active: false,
+          });
+          if (cleared) {
+            setStations((prev) =>
+              prev.map((s) => (s.station_code === station.station_code ? cleared : s))
+            );
+          }
+        }
         return null;
       }
 
@@ -199,9 +211,15 @@ export default function App() {
       try {
         const result = await sendTelemetryBatch(station, pendingRecords);
         await markOfflineRecordsStatus(localIds, 'SYNCED');
-        await updateStation(station.station_code, {
+        const updated = await updateStation(station.station_code, {
           last_synced_at: result.summary.received_at,
+          local_alarm_active: false,
         });
+        if (updated) {
+          setStations((prev) =>
+            prev.map((s) => (s.station_code === station.station_code ? updated : s))
+          );
+        }
         await appendSentLog({
           station_code: station.station_code,
           endpoint: '/telemetry/batch',
@@ -263,6 +281,7 @@ export default function App() {
       let totalRecords = 0;
       let insertedCount = 0;
       let duplicateCount = 0;
+      const localEdgeAlertsCreated = [];
       let syncedAny = false;
       let lastSyncStatus = 'COMPLETED';
 
@@ -275,6 +294,7 @@ export default function App() {
             totalRecords += summary.total_records;
             insertedCount += summary.inserted_count;
             duplicateCount += summary.duplicate_count;
+            localEdgeAlertsCreated.push(...(summary.local_edge_alerts_created || []));
             lastSyncStatus = summary.sync_status;
           }
         }
@@ -285,6 +305,7 @@ export default function App() {
             total_records: totalRecords,
             inserted_count: insertedCount,
             duplicate_count: duplicateCount,
+            local_edge_alerts_created: localEdgeAlertsCreated,
           });
         }
       } catch (err) {
