@@ -137,3 +137,72 @@ export async function getLatestSentLogs(limit = 50) {
   const allLogs = await db.getAll('sent_logs');
   return allLogs.sort((a, b) => b.log_id - a.log_id).slice(0, limit);
 }
+
+export async function enqueueOfflineRecord({
+  station_code,
+  recorded_at,
+  rainfall_mm,
+  water_level_cm,
+  battery_pct,
+  buffered = true,
+  local_alarm_triggered = false,
+}) {
+  const db = await getSensorDb();
+  const record = {
+    station_code,
+    recorded_at: recorded_at || new Date().toISOString(),
+    rainfall_mm,
+    water_level_cm,
+    battery_pct,
+    buffered,
+    local_alarm_triggered,
+    sync_status: 'PENDING',
+  };
+  const local_id = await db.add('offline_queue', record);
+  return { ...record, local_id };
+}
+
+export async function getPendingOfflineRecords(stationCode = null) {
+  const db = await getSensorDb();
+  const all = stationCode
+    ? await db.getAllFromIndex('offline_queue', 'by_station', stationCode)
+    : await db.getAll('offline_queue');
+  return all
+    .filter((item) => item.sync_status === 'PENDING' || item.sync_status === 'FAILED')
+    .sort((a, b) => new Date(a.recorded_at).getTime() - new Date(b.recorded_at).getTime());
+}
+
+export async function getOfflineQueueSummary() {
+  const db = await getSensorDb();
+  const all = await db.getAll('offline_queue');
+  const pendingByStation = {};
+  let totalPending = 0;
+  let totalSynced = 0;
+
+  for (const item of all) {
+    if (item.sync_status === 'PENDING' || item.sync_status === 'FAILED') {
+      totalPending += 1;
+      pendingByStation[item.station_code] = (pendingByStation[item.station_code] || 0) + 1;
+    } else if (item.sync_status === 'SYNCED') {
+      totalSynced += 1;
+    }
+  }
+
+  return { pendingByStation, totalPending, totalSynced };
+}
+
+export async function markOfflineRecordsStatus(localIds, syncStatus) {
+  if (!localIds || localIds.length === 0) {
+    return;
+  }
+  const db = await getSensorDb();
+  const tx = db.transaction('offline_queue', 'readwrite');
+  const store = tx.objectStore('offline_queue');
+  for (const localId of localIds) {
+    const row = await store.get(localId);
+    if (row) {
+      await store.put({ ...row, sync_status: syncStatus });
+    }
+  }
+  await tx.done;
+}

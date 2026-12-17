@@ -8,9 +8,12 @@ import {
 
 export function StationControlPanel({
   station,
+  pendingQueueCount = 0,
   onSaveToken,
   onSendTelemetry,
   onSyncConfig,
+  onToggleOnline,
+  onSyncStationQueue,
 }) {
   const [tokenInput, setTokenInput] = useState('');
   const [tokenNotice, setTokenNotice] = useState('');
@@ -24,6 +27,7 @@ export function StationControlPanel({
   const [sendFeedback, setSendFeedback] = useState(null);
   const [isSending, setIsSending] = useState(false);
   const [isSyncingConfig, setIsSyncingConfig] = useState(false);
+  const [isSyncingQueue, setIsSyncingQueue] = useState(false);
 
   useEffect(() => {
     if (!station) {
@@ -105,10 +109,21 @@ export function StationControlPanel({
         await onSaveToken(station.station_code, tokenInput.trim());
       }
       const result = await onSendTelemetry(stationWithCurrentToken, check.payload);
-      setSendFeedback({
-        ok: true,
-        message: `Terkirim (ID #${result.responsePayload.telemetry_id}) · Level: ${result.responsePayload.evaluated_level}`,
-      });
+      if (result.queued) {
+        setSendFeedback({
+          ok: true,
+          buffered: true,
+          message:
+            result.reason === 'NETWORK_ERROR'
+              ? `Jaringan ke server putus — disimpan ke offline_queue (#${result.localRecord.local_id}, buffered = true).`
+              : `Mode OFFLINE — disimpan ke offline_queue (#${result.localRecord.local_id}, buffered = true).`,
+        });
+      } else {
+        setSendFeedback({
+          ok: true,
+          message: `Terkirim (ID #${result.responsePayload.telemetry_id}) · Level: ${result.responsePayload.evaluated_level}`,
+        });
+      }
     } catch (err) {
       setSendFeedback({
         ok: false,
@@ -135,6 +150,27 @@ export function StationControlPanel({
       });
     } finally {
       setIsSyncingConfig(false);
+    }
+  };
+
+  const handleSyncStationQueueClick = async () => {
+    setSendFeedback(null);
+    setIsSyncingQueue(true);
+    try {
+      const summary = await onSyncStationQueue(station);
+      if (summary) {
+        setSendFeedback({
+          ok: true,
+          message: `Sync batch selesai: ${summary.inserted_count} masuk, ${summary.duplicate_count} duplikat (total ${summary.total_records}).`,
+        });
+      }
+    } catch (err) {
+      setSendFeedback({
+        ok: false,
+        message: err.message || 'Gagal menyinkronkan antrean batch stasiun.',
+      });
+    } finally {
+      setIsSyncingQueue(false);
     }
   };
 
@@ -169,11 +205,52 @@ export function StationControlPanel({
         </span>
       </div>
 
+      {/* Toggle Mode Online / Offline + Info Antrean Stasiun (SN4.1) */}
+      <div className="p-gutter-sm bg-canvas border border-border-subtle rounded-sm flex flex-col gap-gutter-sm">
+        <div className="flex items-center justify-between gap-gutter-sm">
+          <div>
+            <div className="font-label text-label-sm text-primary">
+              Koneksi Node Sensor
+            </div>
+            <div className="font-body text-body-sm text-muted tabular-nums">
+              Antrean offline stasiun: <strong>{pendingQueueCount}</strong>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            role="switch"
+            aria-checked={station.is_online}
+            onClick={() => onToggleOnline(station.station_code, !station.is_online)}
+            className={`h-8 px-gutter-md rounded-sm font-label text-label-sm transition-colors duration-state-change ease-state-change ${
+              station.is_online
+                ? 'bg-secondary text-on-secondary hover:bg-primary hover:text-on-primary'
+                : 'bg-awas text-awas-foreground hover:opacity-90'
+            }`}
+          >
+            {station.is_online ? 'ONLINE (Putuskan)' : 'OFFLINE (Hubungkan)'}
+          </button>
+        </div>
+
+        {pendingQueueCount > 0 && station.is_online && (
+          <button
+            type="button"
+            onClick={handleSyncStationQueueClick}
+            disabled={isSyncingQueue}
+            className="h-8 px-gutter-sm rounded-sm bg-primary text-on-primary font-label text-label-sm hover:bg-secondary hover:text-on-secondary disabled:opacity-60 transition-colors duration-state-change ease-state-change"
+          >
+            {isSyncingQueue
+              ? 'Menyinkronkan...'
+              : `Sinkronkan ${pendingQueueCount} Antrean Stasiun Ini`}
+          </button>
+        )}
+      </div>
+
       {/* Form Input & Pengiriman Telemetri Tunggal (SN2.1 & SN2.2) */}
       <form onSubmit={handleSendSubmit} noValidate className="flex flex-col gap-gutter-sm">
         <div className="flex items-center justify-between">
           <h3 className="font-label text-label-lg text-primary">
-            Kontrol Telemetri Tunggal
+            {station.is_online ? 'Kontrol Telemetri Tunggal' : 'Rekam ke Antrean Offline'}
           </h3>
 
           {/* Toggle Satuan cm | m */}
@@ -222,9 +299,11 @@ export function StationControlPanel({
           <div
             role="status"
             className={`p-gutter-sm rounded-sm border font-body text-body-sm ${
-              sendFeedback.ok
-                ? 'border-secondary bg-canvas text-secondary-ink'
-                : 'border-awas bg-canvas text-awas-ink'
+              !sendFeedback.ok
+                ? 'border-awas bg-canvas text-awas-ink'
+                : sendFeedback.buffered
+                  ? 'border-siaga bg-canvas text-siaga-ink'
+                  : 'border-secondary bg-canvas text-secondary-ink'
             }`}
           >
             {sendFeedback.message}
@@ -281,19 +360,29 @@ export function StationControlPanel({
         <button
           type="submit"
           disabled={isSending}
-          className="mt-gutter-xs h-10 px-gutter-base rounded-sm bg-secondary text-on-secondary font-label text-label-md hover:bg-primary hover:text-on-primary disabled:opacity-60 transition-colors duration-state-change ease-state-change inline-flex items-center justify-center gap-gutter-xs"
+          className={`mt-gutter-xs h-10 px-gutter-base rounded-sm font-label text-label-md disabled:opacity-60 transition-colors duration-state-change ease-state-change inline-flex items-center justify-center gap-gutter-xs ${
+            station.is_online
+              ? 'bg-secondary text-on-secondary hover:bg-primary hover:text-on-primary'
+              : 'bg-siaga text-on-siaga hover:opacity-90'
+          }`}
         >
           <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
-            send
+            {station.is_online ? 'send' : 'save'}
           </span>
-          <span>{isSending ? 'Mengirim...' : 'Kirim Telemetri Sekarang'}</span>
+          <span>
+            {isSending
+              ? 'Memproses...'
+              : station.is_online
+                ? 'Kirim Telemetri Sekarang'
+                : 'Simpan ke Antrean Offline'}
+          </span>
         </button>
 
         <button
           type="button"
           onClick={handleSyncConfigClick}
-          disabled={isSyncingConfig}
-          className="h-9 px-gutter-md rounded-sm border border-border bg-surface text-primary font-label text-label-sm hover:bg-canvas disabled:opacity-60 transition-colors duration-state-change ease-state-change inline-flex items-center justify-center gap-gutter-xs"
+          disabled={isSyncingConfig || !station.is_online}
+          className="h-9 px-gutter-md rounded-sm border border-border bg-surface text-primary font-label text-label-sm hover:bg-canvas disabled:opacity-50 transition-colors duration-state-change ease-state-change inline-flex items-center justify-center gap-gutter-xs"
         >
           <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
             sync

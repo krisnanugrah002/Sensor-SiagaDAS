@@ -1,8 +1,21 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { API_BASE_URL } from './config/env';
-import { appendSentLog, initAndSeedSensorDb, updateStation } from './db/sensorDb';
-import { fetchStationConfig, sendSingleTelemetry } from './lib/telemetryApi';
+import {
+  appendSentLog,
+  enqueueOfflineRecord,
+  getOfflineQueueSummary,
+  getPendingOfflineRecords,
+  initAndSeedSensorDb,
+  markOfflineRecordsStatus,
+  updateStation,
+} from './db/sensorDb';
+import {
+  fetchStationConfig,
+  sendSingleTelemetry,
+  sendTelemetryBatch,
+} from './lib/telemetryApi';
 import { AutoSendBar } from './components/AutoSendBar';
+import { OfflineSyncBar } from './components/OfflineSyncBar';
 import { SimulatorMap } from './components/SimulatorMap';
 import { StationFilterBar } from './components/StationFilterBar';
 import { StationTable } from './components/StationTable';
@@ -37,17 +50,32 @@ export default function App() {
   const [autoSendWarning, setAutoSendWarning] = useState('');
   const [lastTickSummary, setLastTickSummary] = useState(null);
 
+  const [queueSummary, setQueueSummary] = useState({
+    pendingByStation: {},
+    totalPending: 0,
+    totalSynced: 0,
+  });
+  const [isSyncingBatch, setIsSyncingBatch] = useState(false);
+  const [lastBatchResult, setLastBatchResult] = useState(null);
+  const [syncError, setSyncError] = useState('');
+
   const stationsRef = useRef(stations);
   stationsRef.current = stations;
   const checkedCodesRef = useRef(checkedCodes);
   checkedCodesRef.current = checkedCodes;
 
+  const refreshQueueSummary = useCallback(async () => {
+    const summary = await getOfflineQueueSummary();
+    setQueueSummary(summary);
+  }, []);
+
   useEffect(() => {
     let active = true;
     initAndSeedSensorDb()
-      .then((res) => {
+      .then(async (res) => {
         if (!active) return;
         setStations(res.stations);
+        await refreshQueueSummary();
         setDbReady(true);
       })
       .catch((err) => {
@@ -57,7 +85,7 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [refreshQueueSummary]);
 
   const filteredStations = useMemo(
     () =>
@@ -87,39 +115,213 @@ export default function App() {
     }
   };
 
-  const handleSendTelemetry = useCallback(async (station, readings) => {
-    try {
-      const result = await sendSingleTelemetry(station, readings);
+  const bufferReadingLocally = useCallback(
+    async (station, readings, reason) => {
+      const localRecord = await enqueueOfflineRecord({
+        station_code: station.station_code,
+        recorded_at: new Date().toISOString(),
+        rainfall_mm: readings.rainfall_mm,
+        water_level_cm: readings.water_level_cm,
+        battery_pct: readings.battery_pct,
+        buffered: true,
+        local_alarm_triggered: false,
+      });
+
       const updated = await updateStation(station.station_code, {
         last_rainfall_mm: readings.rainfall_mm,
         last_water_level_cm: readings.water_level_cm,
         last_battery_pct: readings.battery_pct ?? station.last_battery_pct,
-        last_synced_at: result.responsePayload.ingested_at,
       });
       if (updated) {
         setStations((prev) =>
           prev.map((s) => (s.station_code === station.station_code ? updated : s))
         );
       }
-      await appendSentLog({
-        station_code: station.station_code,
-        endpoint: '/telemetry',
-        http_status: result.status,
-        request_payload: result.requestPayload,
-        response_payload: result.responsePayload,
-      });
-      return result;
-    } catch (err) {
-      await appendSentLog({
-        station_code: station.station_code,
-        endpoint: '/telemetry',
-        http_status: err.status || 0,
-        request_payload: err.requestPayload || null,
-        response_payload: err.responsePayload || { error: { message: err.message } },
-      });
-      throw err;
-    }
-  }, []);
+
+      await refreshQueueSummary();
+      return { queued: true, reason, localRecord };
+    },
+    [refreshQueueSummary]
+  );
+
+  const handleSendTelemetry = useCallback(
+    async (station, readings) => {
+      if (!station.is_online) {
+        return bufferReadingLocally(station, readings, 'OFFLINE_MODE');
+      }
+
+      try {
+        const result = await sendSingleTelemetry(station, readings);
+        const updated = await updateStation(station.station_code, {
+          last_rainfall_mm: readings.rainfall_mm,
+          last_water_level_cm: readings.water_level_cm,
+          last_battery_pct: readings.battery_pct ?? station.last_battery_pct,
+          last_synced_at: result.responsePayload.ingested_at,
+        });
+        if (updated) {
+          setStations((prev) =>
+            prev.map((s) => (s.station_code === station.station_code ? updated : s))
+          );
+        }
+        await appendSentLog({
+          station_code: station.station_code,
+          endpoint: '/telemetry',
+          http_status: result.status,
+          request_payload: result.requestPayload,
+          response_payload: result.responsePayload,
+        });
+        return { queued: false, ...result };
+      } catch (err) {
+        if (err.isNetworkError) {
+          return bufferReadingLocally(station, readings, 'NETWORK_ERROR');
+        }
+        await appendSentLog({
+          station_code: station.station_code,
+          endpoint: '/telemetry',
+          http_status: err.status || 0,
+          request_payload: err.requestPayload || null,
+          response_payload: err.responsePayload || { error: { message: err.message } },
+        });
+        throw err;
+      }
+    },
+    [bufferReadingLocally]
+  );
+
+  const syncStationQueue = useCallback(
+    async (station) => {
+      const pendingRecords = await getPendingOfflineRecords(station.station_code);
+      if (pendingRecords.length === 0) {
+        return null;
+      }
+
+      const localIds = pendingRecords.map((item) => item.local_id);
+      try {
+        const result = await sendTelemetryBatch(station, pendingRecords);
+        await markOfflineRecordsStatus(localIds, 'SYNCED');
+        await updateStation(station.station_code, {
+          last_synced_at: result.summary.received_at,
+        });
+        await appendSentLog({
+          station_code: station.station_code,
+          endpoint: '/telemetry/batch',
+          http_status: result.status,
+          request_payload: result.requestPayload,
+          response_payload: result.responsePayload,
+        });
+        await refreshQueueSummary();
+        setLastBatchResult({
+          scopeLabel: station.station_code,
+          ...result.summary,
+        });
+        return result.summary;
+      } catch (err) {
+        await markOfflineRecordsStatus(localIds, 'FAILED');
+        await appendSentLog({
+          station_code: station.station_code,
+          endpoint: '/telemetry/batch',
+          http_status: err.status || 0,
+          request_payload: err.requestPayload || null,
+          response_payload: err.responsePayload || { error: { message: err.message } },
+        });
+        await refreshQueueSummary();
+        throw err;
+      }
+    },
+    [refreshQueueSummary]
+  );
+
+  const handleToggleStationOnline = useCallback(
+    async (stationCode, nextOnline) => {
+      setSyncError('');
+      const updated = await updateStation(stationCode, { is_online: nextOnline });
+      if (!updated) {
+        return;
+      }
+      setStations((prev) =>
+        prev.map((s) => (s.station_code === stationCode ? updated : s))
+      );
+
+      if (nextOnline) {
+        setIsSyncingBatch(true);
+        try {
+          await syncStationQueue(updated);
+        } catch (err) {
+          setSyncError(err.message || `Gagal sinkronisasi batch untuk ${stationCode}.`);
+        } finally {
+          setIsSyncingBatch(false);
+        }
+      }
+    },
+    [syncStationQueue]
+  );
+
+  const syncOnlineStations = useCallback(
+    async (targetStations, scopeLabel) => {
+      setSyncError('');
+      setIsSyncingBatch(true);
+      let totalRecords = 0;
+      let insertedCount = 0;
+      let duplicateCount = 0;
+      let syncedAny = false;
+      let lastSyncStatus = 'COMPLETED';
+
+      try {
+        for (const st of targetStations) {
+          if (!st.is_online) continue;
+          const summary = await syncStationQueue(st);
+          if (summary) {
+            syncedAny = true;
+            totalRecords += summary.total_records;
+            insertedCount += summary.inserted_count;
+            duplicateCount += summary.duplicate_count;
+            lastSyncStatus = summary.sync_status;
+          }
+        }
+        if (syncedAny) {
+          setLastBatchResult({
+            scopeLabel,
+            sync_status: lastSyncStatus,
+            total_records: totalRecords,
+            inserted_count: insertedCount,
+            duplicate_count: duplicateCount,
+          });
+        }
+      } catch (err) {
+        setSyncError(err.message || 'Gagal menyinkronkan antrean batch.');
+      } finally {
+        setIsSyncingBatch(false);
+      }
+    },
+    [syncStationQueue]
+  );
+
+  const handleBulkOnlineToggle = useCallback(
+    async (targetStations, nextOnline) => {
+      setSyncError('');
+      const updatedMap = new Map();
+      for (const st of targetStations) {
+        const updated = await updateStation(st.station_code, { is_online: nextOnline });
+        if (updated) {
+          updatedMap.set(st.station_code, updated);
+        }
+      }
+
+      setStations((prev) =>
+        prev.map((s) => updatedMap.get(s.station_code) || s)
+      );
+
+      if (nextOnline) {
+        const updatedList = Array.from(updatedMap.values());
+        await syncOnlineStations(updatedList, `${updatedList.length} titik terfilter`);
+      }
+    },
+    [syncOnlineStations]
+  );
+
+  const handleSyncAllPending = useCallback(async () => {
+    await syncOnlineStations(stationsRef.current, 'Semua Titik Online');
+  }, [syncOnlineStations]);
 
   const handleSyncConfig = async (station) => {
     const cfg = await fetchStationConfig(station);
@@ -297,6 +499,17 @@ export default function App() {
           totalAll={stations.length}
         />
 
+        <OfflineSyncBar
+          queueSummary={queueSummary}
+          filteredCount={filteredStations.length}
+          isSyncing={isSyncingBatch}
+          lastBatchResult={lastBatchResult}
+          syncError={syncError}
+          onSetFilteredOffline={() => handleBulkOnlineToggle(filteredStations, false)}
+          onSetFilteredOnline={() => handleBulkOnlineToggle(filteredStations, true)}
+          onSyncAllPending={handleSyncAllPending}
+        />
+
         <AutoSendBar
           enabled={autoSendEnabled}
           intervalSec={autoSendIntervalSec}
@@ -324,6 +537,8 @@ export default function App() {
               checkedCodes={checkedCodes}
               onToggleCheck={handleToggleCheck}
               onToggleCheckAllFiltered={handleToggleCheckAllFiltered}
+              pendingByStation={queueSummary.pendingByStation}
+              onToggleOnline={handleToggleStationOnline}
             />
           </div>
 
@@ -331,9 +546,16 @@ export default function App() {
           <div className="lg:col-span-4 min-w-0">
             <StationControlPanel
               station={selectedStation}
+              pendingQueueCount={
+                selectedStation
+                  ? queueSummary.pendingByStation[selectedStation.station_code] || 0
+                  : 0
+              }
               onSaveToken={handleSaveToken}
               onSendTelemetry={handleSendTelemetry}
               onSyncConfig={handleSyncConfig}
+              onToggleOnline={handleToggleStationOnline}
+              onSyncStationQueue={syncStationQueue}
             />
           </div>
         </div>

@@ -7,6 +7,8 @@ export function StationTable({
   checkedCodes,
   onToggleCheck,
   onToggleCheckAllFiltered,
+  pendingByStation,
+  onToggleOnline,
 }) {
   const allFilteredChecked =
     stations.length > 0 && stations.every((st) => checkedCodes.has(st.station_code));
@@ -22,7 +24,7 @@ export function StationTable({
             Daftar Titik Pantau
           </h2>
           <p className="font-body text-body-sm text-muted">
-            Klik baris stasiun atau marker peta untuk kontrol tunggal. Centang kotak untuk Auto-Send.
+            Klik baris untuk memilih, centang untuk Auto-Send, dan klik badge ONLINE/OFFLINE untuk simulasi putus koneksi.
           </p>
         </div>
         <span className="px-gutter-sm py-0.5 bg-canvas border border-border rounded-sm font-label text-label-sm text-primary tabular-nums">
@@ -78,6 +80,7 @@ export function StationTable({
               stations.map((st) => {
                 const isSelected = st.station_code === selectedStationCode;
                 const isChecked = checkedCodes.has(st.station_code);
+                const pendingCount = pendingByStation?.[st.station_code] || 0;
                 const visualStatus = evaluateStationVisualStatus(st);
                 const meta = STATUS_META[visualStatus] || STATUS_META.NORMAL;
 
@@ -113,7 +116,14 @@ export function StationTable({
                       </span>
                     </td>
                     <td className="px-gutter-md py-gutter-sm font-body text-body-md text-on-surface">
-                      {st.station_name}
+                      <div className="flex items-center gap-gutter-xs flex-wrap">
+                        <span>{st.station_name}</span>
+                        {pendingCount > 0 && (
+                          <span className="px-1.5 py-0.5 rounded-sm bg-siaga text-on-siaga font-label text-label-sm tabular-nums">
+                            Antrean: {pendingCount}
+                          </span>
+                        )}
+                      </div>
                     </td>
                     <td className="px-gutter-md py-gutter-sm font-mono text-mono-code text-muted">
                       {st.das_id}
@@ -121,16 +131,22 @@ export function StationTable({
                     <td className="px-gutter-md py-gutter-sm font-label text-label-sm text-primary">
                       {st.zone}
                     </td>
-                    <td className="px-gutter-md py-gutter-sm">
-                      <span
-                        className={`inline-flex items-center px-1.5 py-0.5 rounded-sm font-label text-label-sm uppercase ${
+                    <td
+                      className="px-gutter-md py-gutter-sm"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => onToggleOnline(st.station_code, !st.is_online)}
+                        title="Klik untuk ubah mode Online/Offline titik ini"
+                        className={`inline-flex items-center px-1.5 py-0.5 rounded-sm font-label text-label-sm uppercase transition-colors duration-state-change ease-state-change ${
                           st.is_online
-                            ? 'bg-surface border border-secondary text-secondary-ink'
-                            : 'bg-surface border border-awas text-awas-ink'
+                            ? 'bg-surface border border-secondary text-secondary-ink hover:bg-canvas'
+                            : 'bg-surface border border-awas text-awas-ink hover:bg-canvas'
                         }`}
                       >
                         {st.is_online ? 'ONLINE' : 'OFFLINE'}
-                      </span>
+                      </button>
                     </td>
                     <td className="px-gutter-md py-gutter-sm">
                       <span

@@ -1,5 +1,7 @@
 import { API_BASE_URL } from '../config/env.js';
 
+const BATCH_CHUNK_SIZE = 200;
+
 async function parseJsonSafe(response) {
   const contentType = response.headers.get('content-type') || '';
   if (!contentType.includes('application/json')) {
@@ -25,6 +27,17 @@ function buildApiError(status, payload, fallbackMessage) {
   return err;
 }
 
+async function fetchWithNetworkFlag(url, options) {
+  try {
+    return await fetch(url, options);
+  } catch (networkErr) {
+    const err = new Error('Koneksi ke server SiagaDAS terputus.');
+    err.isNetworkError = true;
+    err.cause = networkErr;
+    throw err;
+  }
+}
+
 export async function sendSingleTelemetry(station, readings) {
   const requestBody = {
     station_code: station.station_code,
@@ -36,15 +49,21 @@ export async function sendSingleTelemetry(station, readings) {
     local_alarm_triggered: false,
   };
 
-  const response = await fetch(`${API_BASE_URL}/telemetry`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Accept: 'application/json',
-      Authorization: `Bearer ${station.token}`,
-    },
-    body: JSON.stringify(requestBody),
-  });
+  let response;
+  try {
+    response = await fetchWithNetworkFlag(`${API_BASE_URL}/telemetry`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        Authorization: `Bearer ${station.token}`,
+      },
+      body: JSON.stringify(requestBody),
+    });
+  } catch (err) {
+    err.requestPayload = requestBody;
+    throw err;
+  }
 
   const payload = await parseJsonSafe(response);
   if (!response.ok) {
@@ -64,8 +83,86 @@ export async function sendSingleTelemetry(station, readings) {
   };
 }
 
+export async function sendTelemetryBatch(station, pendingRecords) {
+  const syncBatchIds = [];
+  const localEdgeAlertsCreated = [];
+  let totalRecords = 0;
+  let insertedCount = 0;
+  let duplicateCount = 0;
+  let lastReceivedAt = null;
+  let lastChunkRequest = null;
+  let lastChunkResponse = null;
+
+  for (let i = 0; i < pendingRecords.length; i += BATCH_CHUNK_SIZE) {
+    const chunk = pendingRecords.slice(i, i + BATCH_CHUNK_SIZE);
+    const requestBody = {
+      station_code: station.station_code,
+      records: chunk.map((item) => ({
+        recorded_at: item.recorded_at,
+        rainfall_mm: item.rainfall_mm,
+        water_level_cm: item.water_level_cm,
+        battery_pct: item.battery_pct,
+        buffered: true,
+        local_alarm_triggered: Boolean(item.local_alarm_triggered),
+      })),
+    };
+    lastChunkRequest = requestBody;
+
+    let response;
+    try {
+      response = await fetchWithNetworkFlag(`${API_BASE_URL}/telemetry/batch`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          Authorization: `Bearer ${station.token}`,
+        },
+        body: JSON.stringify(requestBody),
+      });
+    } catch (err) {
+      err.requestPayload = requestBody;
+      throw err;
+    }
+
+    const payload = await parseJsonSafe(response);
+    if (!response.ok) {
+      const err = buildApiError(
+        response.status,
+        payload,
+        'Gagal menyinkronkan antrean batch ke server SiagaDAS.'
+      );
+      err.requestPayload = requestBody;
+      throw err;
+    }
+
+    lastChunkResponse = payload;
+    syncBatchIds.push(payload.sync_batch_id);
+    totalRecords += payload.total_records;
+    insertedCount += payload.inserted_count;
+    duplicateCount += payload.duplicate_count;
+    localEdgeAlertsCreated.push(...(payload.local_edge_alerts_created || []));
+    lastReceivedAt = payload.received_at;
+  }
+
+  return {
+    status: 200,
+    requestPayload: lastChunkRequest,
+    responsePayload: lastChunkResponse,
+    summary: {
+      station_code: station.station_code,
+      sync_batch_ids: syncBatchIds,
+      sync_status: lastChunkResponse?.sync_status || 'COMPLETED',
+      total_records: totalRecords,
+      inserted_count: insertedCount,
+      duplicate_count: duplicateCount,
+      local_edge_alerts_created: localEdgeAlertsCreated,
+      received_at: lastReceivedAt,
+    },
+  };
+}
+
 export async function fetchStationConfig(station) {
-  const response = await fetch(
+  const response = await fetchWithNetworkFlag(
     `${API_BASE_URL}/sensors/${encodeURIComponent(station.station_code)}/config`,
     {
       method: 'GET',
